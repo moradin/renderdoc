@@ -69,7 +69,9 @@ The detailed status, with how each part works and how it was tested, is in
     fragment's shader output is known where it covers the pixel centre; a chosen sample says
     whether the sample mask left it out. "Debug Pixel" on a fragment debugs that fragment, from
     its primitive, even where it was hidden or rejected; with instancing, the primitive's last
-    instance at the pixel;
+    instance at the pixel. Upstream's shared pixel history tests pass, with D3D9's differences,
+    which `docs/how/how_inspect_pixel.rst` lists. A pixel with 796 fragments from 8 draws (and
+    2 clears) took 0.3 seconds;
   - GPU durations (the Event Browser's Duration column) and samples passed, in the Performance
     Counter Viewer too;
   - resource usage: the Resource Inspector's usage list and the timeline's usage markers;
@@ -90,10 +92,10 @@ Not implemented:
   debugged either, since it isn't a shader. They say why in the UI;
 - stepping through HLSL source: shaders are debugged in their assembly, since the debug
   information `/Zi` adds to shader model 2 and 3 bytecode isn't read;
-- in pixel history (step 6 of the plan, in progress): the fragments of draws to multisampled
-  targets that use the depth stencil, and per sample values, which D3D9 can't read. Draws whose
+- in pixel history: the fragments of draws to multisampled targets that use the depth stencil,
+  or to D32 and D24FS8 depth stencils, and per sample values, which D3D9 can't read. Draws whose
   fragments at the pixel are all outside the depth range aren't listed, since D3D9 can't turn
-  depth clipping off;
+  depth clipping off, and no draw is shown as having no pixel shader, since D3D9 can't tell;
 - GPU counters other than duration and samples passed: D3D9 has no pipeline statistics query;
 - messages from the D3D9 debug runtime, which doesn't run on Windows 8 and later. Only the calls
   the runtime rejects are reported;
@@ -195,6 +197,7 @@ Not tested yet:
   - the shader editing docs have a D3D9 section.
 - **Shader debugging docs**: `docs/how/how_debug_shader.rst` lists D3D9 among the APIs that can
   debug shaders, and has a D3D9 section.
+- **Pixel history docs**: `docs/how/how_inspect_pixel.rst` has a D3D9 section.
 - **Shader debugger constants** (`ShaderViewer.cpp`, every API): a constant's value is only read
   as a constant block binding when the source variable points at a whole block (or an element of
   an array of them). Before, any value whose bits looked like a binding showed the bound block
@@ -209,8 +212,11 @@ Not tested yet:
   run two enumerations at once and crash while a capture loaded. Upstream has this bug too.
 - **Test framework** (`util/test`): the D3D9 tests in `tests/D3D9` and `D3D11_D3DPERF_Markers` in
   `tests/D3D11` share a base class, `rdtest/shared/D3D9_Test.py`, which `rdtest/__init__.py`
-  imports. Nothing else in upstream's framework changed. Two helpers run it on a local Windows
-  build: `build_pymodule_py3.ps1` and `run_tests_local.py`.
+  imports. Upstream's shared pixel history checks (`rdtest/shared/Pixel_History.py`), which
+  `D3D9_Pixel_History` runs too, skip the "No Output Shader" draw where a demo has none, as D3D9's
+  can't: D3D9 has no pixel shaders without output. Nothing else in upstream's framework changed.
+  Two helpers run it on a local Windows build: `build_pymodule_py3.ps1` and
+  `run_tests_local.py`.
 - **Test programs** (`util/test/demos/demos.vcxproj`): the 32-bit build leaves out the Vulkan and
   D3D12 tests, which no longer compile for 32-bit upstream either.
 

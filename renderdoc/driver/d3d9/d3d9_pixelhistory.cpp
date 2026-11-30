@@ -65,14 +65,14 @@
 //     the fragment output and its depth as the depth stencil stores it.
 //   - a fragment that wasn't discarded and didn't pass failed the depth test if its depth doesn't
 //     pass the draw's ZFUNC against the stored depth before it, and otherwise the stencil test.
-//   Up to 255 fragments are listed, as on the other APIs: past that the last one stands for the
-//   rest. A draw with one fragment keeps the draw's own failure and values. On multisampled
-//   targets (6.6) the pixel is kept and put back with a 1x1 multisampled copy, which keeps each
-//   sample, and the counts are of samples. The depth stencil's samples can't be put back, so only
-//   draws that don't use it are split there, and a fragment's shader output is read single
-//   sampled, at the pixel centre where the GPU runs the shader: unknown for a fragment that
-//   doesn't cover the centre, or under a sample mask. Depth stencils that can't be written back
-//   exactly and patches aren't split.
+//   Up to 255 fragments are listed, as on the other APIs: past that the 255th has the draw's
+//   value after it, standing for the rest. A draw with one fragment keeps the draw's own failure
+//   and values. On multisampled targets (6.6) the pixel is kept and put back with a 1x1
+//   multisampled copy, which keeps each sample, and the counts are of samples. The depth stencil's
+//   samples can't be put back, so only draws that don't use it are split there, and a fragment's
+//   shader output is read single sampled, at the pixel centre where the GPU runs the shader:
+//   unknown for a fragment that doesn't cover the centre, or under a sample mask. Depth stencils
+//   that can't be written back exactly and patches aren't split.
 // * Clears and copies are decided on the CPU: Clear writes inside the viewport, the scissor rect
 //   when the scissor test is on, and its rects; ColorFill, StretchRect and UpdateSurface only in
 //   their destination rectangle (D3D9WriteRegion, kept at load). UpdateTexture and
@@ -80,9 +80,9 @@
 // * Values: a colour target's pixel is copied into a 1x1 render target of its format with
 //   StretchRect, which resolves multisampled targets, and read back, into a system memory texture
 //   for A8, L8 and L16, which have no system memory surfaces. A chosen sample (sub.sample) only
-//   decides whether the sample mask removed a draw there, as D3D11 decides. A depth stencil's pixel is
-//   read with the depth and stencil tests (ReadDepthStencilPixel, d3d9_depth.cpp). A colour
-//   target's modifications have the bound depth stencil's values too, for draws.
+//   decides whether the sample mask removed a draw there, as D3D11 decides. A depth stencil's
+//   pixel is read with the depth and stencil tests (ReadDepthStencilPixel, d3d9_depth.cpp). A
+//   colour target's modifications have the bound depth stencil's values too, for draws.
 // * As on D3D11, clears are modifications of their own, the copies and GenerateMipSubLevels are
 //   direct writes, and a colour clear has no depth and a depth clear no colour.
 
@@ -815,7 +815,7 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
       ok = false;
     }
 
-    // which primitives reach it, by bisection
+    // which primitives reach it, by bisection, the first 255 of them
     rdcarray<uint32_t> prims;
     struct Range
     {
@@ -825,7 +825,7 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
     rdcarray<Range> ranges;
     if(ok && count > 0)
       ranges.push_back({0, total, 0, count});
-    while(!ranges.empty() && !queryFailed)
+    while(!ranges.empty() && !queryFailed && prims.size() < MaxFragments)
     {
       Range r = ranges.back();
       ranges.pop_back();
@@ -845,13 +845,6 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
       ranges.push_back({r.lo, mid, r.countLo, countMid});
     }
     ok = ok && !queryFailed && !prims.empty();
-
-    if(ok && prims.size() > MaxFragments)
-    {
-      const uint32_t last = prims.back();
-      prims.resize(MaxFragments - 1);
-      prims.push_back(last);
-    }
 
     const bool single = prims.size() == 1;
     // the counts of the fragment before, with the shader and with everything
@@ -1042,11 +1035,20 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
 
     readValue(mod.postMod, ds, NULL);
 
-    // what a clear or copy writes is its result
     if(!draw)
+    {
+      // what a clear or copy writes is its result
       mod.shaderOut = mod.postMod;
+    }
     else
+    {
+      // a draw that isn't split has no known output (invalid), with no depth or stencil (-1)
+      // rather than zeros
+      RDCEraseEl(mod.shaderOut.col);
+      mod.shaderOut.depth = -1.0f;
+      mod.shaderOut.stencil = -1;
       mod.shaderOut.SetInvalid();
+    }
 
     if(frags.empty())
     {

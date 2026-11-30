@@ -875,10 +875,11 @@ class Pixel_History(rdtest.TestCase):
         with self.pixel_history(tex, x, y, sub, comp) as history:
             self.check_events(events, history.modifs)
 
-        if self.has_colour:
+        # D3D9 has no pixel shaders without output
+        test_marker = self.find_action("No Output Shader", base_eid)
+        if self.has_colour and test_marker is not None:
             x, y = self.relative_xy(120, 110)
             rdtest.log.print(f"Testing D3D no-output shader {x}, {y}")
-            test_marker = self.find_action("No Output Shader", base_eid)
             self.set_event(test_marker.nextAction.eventId, True)
 
             events = [

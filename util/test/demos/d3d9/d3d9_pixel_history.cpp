@@ -85,6 +85,30 @@ float4 main(float3 pos : POSITION, float4 col : COLOR0, out float4 outCol : TEXC
 
 )EOSHADER";
 
+  // "300 Instances": D3D9 draws an instanced draw whose shader reads nothing from the instance
+  // stream once, so this adds the instance data, zeros, to the position
+  const std::string instancesVertex = R"EOSHADER(
+
+float4 main(float3 pos : POSITION, float4 col : COLOR0, float4 inst : TEXCOORD1,
+            out float4 outCol : TEXCOORD0) : POSITION
+{
+  outCol = ProcessColor(col);
+  return float4(pos + inst.xyz, 1.0f);
+}
+
+)EOSHADER";
+
+  // "Sample Colouring": D3D9 has no sample index, so this is D3D11_Pixel_History's colour for
+  // sample 0, the only one on single sampled targets
+  const std::string samplePixel = R"EOSHADER(
+
+float4 main() : COLOR0
+{
+  return float4(1, 0, 0, 1 + ALPHA_ADD);
+}
+
+)EOSHADER";
+
   // D3D9's VPOS is the pixel's integer coordinates, D3D11's SV_Position its centre: this discards
   // the column D3D11's does
   const std::string pixel = R"EOSHADER(
@@ -450,6 +474,8 @@ float4 main(out float d : DEPTH) : COLOR0
     int stencil = -1;
     // for draws, the fragments
     std::vector<FragValue> frags;
+    // whether there were more than MaxFragments, and the last of frags stands for the rest
+    bool capped = false;
   };
 
   struct Record
@@ -1023,11 +1049,11 @@ float4 main(out float d : DEPTH) : COLOR0
       if(last != reached)
         TEST_ERROR("'%s' drawn in parts reaches (%d, %d) %u times, the whole draw %u",
                    curMarker.c_str(), Probes[p][0], Probes[p][1], last, reached);
+      // the first 255, as the other APIs list them: the last has the pixel after the draw (Event)
       if(prims[p].size() > MaxFragments)
       {
-        const UINT lastPrim = prims[p].back();
-        prims[p].resize(MaxFragments - 1);
-        prims[p].push_back(lastPrim);
+        prims[p].resize(MaxFragments);
+        out[p].capped = true;
       }
     }
 
@@ -1238,12 +1264,12 @@ float4 main(out float d : DEPTH) : COLOR0
       rec.probes[p].covered = tested[p].covered;
       memcpy(rec.probes[p].stages, tested[p].stages, sizeof(tested[p].stages));
       rec.probes[p].frags = tested[p].frags;
-      // a draw's one fragment is the draw
-      if(rec.probes[p].frags.size() == 1)
+      // a draw's one fragment is the draw, and past 255 the last stands for the rest
+      if(rec.probes[p].frags.size() == 1 || tested[p].capped)
       {
-        rec.probes[p].frags[0].raw = rec.probes[p].raw;
-        rec.probes[p].frags[0].depth = rec.probes[p].depth;
-        rec.probes[p].frags[0].stencil = rec.probes[p].stencil;
+        rec.probes[p].frags.back().raw = rec.probes[p].raw;
+        rec.probes[p].frags.back().depth = rec.probes[p].depth;
+        rec.probes[p].frags.back().stencil = rec.probes[p].stencil;
       }
     }
     records.push_back(rec);
@@ -1396,8 +1422,7 @@ float4 main(out float d : DEPTH) : COLOR0
       ib->Unlock();
     }
 
-    // 300 Instances: D3D9 instances indexed draws, with a stream of per-instance data the shader
-    // doesn't read
+    // 300 Instances: D3D9 instances indexed draws, with a stream of per-instance data, zeros
     const float instanceData[300][4] = {};
     IDirect3DVertexBuffer9Ptr instanceVB = MakeVB(instanceData, sizeof(instanceData));
     IDirect3DVertexDeclaration9Ptr instanceDecl;
@@ -1434,6 +1459,9 @@ float4 main(out float d : DEPTH) : COLOR0
     IDirect3DVertexShader9Ptr killVS = CreateVS(Compile(killVertex, "main", "vs_2_0"));
     IDirect3DPixelShader9Ptr killPS20 = CreatePS(Compile(killPixel20, "main", "ps_2_0"));
     IDirect3DVertexShader9Ptr instVS = CreateVS(Compile(instVertex, "main", "vs_3_0"));
+    IDirect3DVertexShader9Ptr instancesVS =
+        CreateVS(Compile(common + instancesVertex, "main", "vs_3_0"));
+    IDirect3DPixelShader9Ptr samplePS = CreatePS(Compile(common + samplePixel, "main", "ps_3_0"));
     IDirect3DPixelShader9Ptr killPS11;
     {
       // the compiler doesn't make ps_1_x any more
@@ -1931,6 +1959,10 @@ float4 main(out float d : DEPTH) : COLOR0
     cullFrontState.cull = D3DCULL_CW;
 
     State sampleColourState = depthState;
+    sampleColourState.ps = samplePS;
+
+    State instancesState = depthWriteState;
+    instancesState.vs = instancesVS;
 
     // fixed function vertex and pixel processing
     State ffState = depthState;
@@ -2153,6 +2185,7 @@ float4 main(out float d : DEPTH) : COLOR0
             popMarker();
 
             Marker("300 Instances");
+            SetState(instancesState);
             Draw(
                 [&](UINT n) {
                   dev->SetVertexDeclaration(instanceDecl);
@@ -2199,7 +2232,7 @@ float4 main(out float d : DEPTH) : COLOR0
           SetState(depthState);
           Draw(listPrefix(PixelHistory::DepthTest), PixelHistory::DepthTest.count / 3);
 
-          // D3D9 has no sample index, so this is drawn with the usual shader
+          // D3D9 has no sample index, so this is drawn in sample 0's colour
           Marker("Sample Colouring");
           SetState(sampleColourState);
           Draw(listPrefix(PixelHistory::SampleColour), PixelHistory::SampleColour.count / 3);

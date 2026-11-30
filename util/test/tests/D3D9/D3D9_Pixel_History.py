@@ -69,9 +69,12 @@ RESULT_FLAGS = {'passed': None, 'discarded': 'shaderDiscarded', 'depth': 'depthT
 
 ALL_PASSED = {'*': None}
 
+# the fragments of a draw listed at most, as on the other APIs
+MAX_FRAGMENTS = 255
+
 # The fragments the demo's draws with several at a probe are made to have there, as (primitive,
 # result) in order, per batch. The native run has to agree. Primitives are counted in their
-# instance. Past 255 fragments the last one stands for the rest.
+# instance. Past 255 fragments the 255th has the pixel after the draw, as on the other APIs.
 DESIGNED_FRAGMENTS = {
     ('Depth Test', (275, 258)): {'depth': [(0, 'depth'), (1, 'passed'), (2, 'depth'), (3, 'passed'),
                                            (4, 'passed')],
@@ -90,6 +93,8 @@ DESIGNED_FRAGMENTS = {
     ('Folded Strip', (288, 30)): {'*': [(0, 'passed'), (3, 'passed')]},
     ('Instanced Layers', (304, 30)): {'*': [(0, 'passed')] * 4},
     ('Many Instances', (242, 54)): {'*': [(0, 'passed')] * 255},
+    # upstream's shared draw, whose shader reads its instance data (zeros) so that D3D9 draws them all
+    ('300 Instances', (60, 50)): {'*': [(0, 'passed')] * 255},
     # the topologies. The fan's triangle 1 is culled.
     ('Fan', (224, 70)): {'*': [(0, 'passed'), (2, 'passed')]},
     ('Line List', (240, 70)): {'*': [(0, 'passed'), (2, 'passed'), (3, 'passed')]},
@@ -195,7 +200,18 @@ def same_floats(a, b):
     return [struct.pack('<f', v) for v in a] == [struct.pack('<f', v) for v in b]
 
 
-class D3D9_Pixel_History(rdtest.D3D9_Test):
+# The batches with D3D11_Pixel_History's draws, where upstream's shared checks (rdtest.Pixel_History)
+# also run. They differ for D3D9 in what it can't do:
+# - it can't tell a draw without pixel output from one with: unboundPS is never set, and there's no
+#   "No Output Shader";
+# - depth clipping can't be turned off, so "Simple Test", only depth clipped at (340, 145), isn't
+#   listed there;
+# - the stencil after each of a draw's fragments is known, not unknown (-2): it has to chain from
+#   one fragment to the next instead.
+SHARED_BATCHES = ['Basic', 'Colour Only']
+
+
+class D3D9_Pixel_History(rdtest.D3D9_Test, rdtest.Pixel_History):
     demos_test_name = 'D3D9_Pixel_History'
     internal = False
     slow_test = True
@@ -503,11 +519,19 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
                 continue
 
             last = {}
+            repeats = {}
             for k, m in enumerate(mods):
                 last[m.primitiveID] = k
+                repeats[m.primitiveID] = repeats.get(m.primitiveID, 0) + 1
             for prim, k in sorted(last.items()):
                 f = frags[k]
                 name = f"{batch_name} '{marker}' ({x}, {y}) primitive {prim}"
+                if len(mods) == MAX_FRAGMENTS and repeats[prim] > 1:
+                    # the fragments listed are the first 255: the primitive's last instance, which
+                    # debugging gives, may be past them, and natively isn't recorded
+                    kinds['in instances past the 255th fragment, not compared'] = \
+                        kinds.get('in instances past the 255th fragment, not compared', 0) + 1
+                    continue
                 got = self.debug_fragment(name, x, y, prim)
                 if f['debug_out'] is None:
                     # texkill discarded it: natively there's nothing to compare with
@@ -613,6 +637,54 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
                         f"made to have {expected}")
         return checked
 
+    def check_events(self, events, modifs):
+        """Upstream's shared check of a pixel's events, with D3D9's differences (SHARED_BATCHES)."""
+        adjusted = []
+        for e in events:
+            if e.get('depth_clipped'):
+                continue
+            e = {k: v for k, v in e.items() if k != 'unboundPS'}
+            if 'unknown_post_mod_stencil' in e:
+                e['unknown_post_mod_stencil'] = False
+            adjusted.append(e)
+        super().check_events(adjusted, modifs)
+
+    def check_modifs_consistent(self, modifs):
+        """Upstream's shared check that each modification follows on from the one before, with the
+        stencil known between a draw's fragments: it chains instead of being unknown (-2)."""
+        has_stencil = self.has_stencil
+        self.has_stencil = False
+        try:
+            super().check_modifs_consistent(modifs)
+        finally:
+            self.has_stencil = has_stencil
+        if not has_stencil:
+            return
+        for m, n in zip(modifs, modifs[1:]):
+            if m.eventId == n.eventId and (m.postMod.stencil < 0 or m.postMod.stencil != n.preMod.stencil):
+                self.error(f"postmod stencil at EID {m.eventId} primitive {m.primitiveID}: {m.postMod.stencil} "
+                           f"isn't known, or doesn't match the premod of primitive {n.primitiveID}: "
+                           f"{n.preMod.stencil}")
+
+    def check_shared(self):
+        """Upstream's shared pixel history checks, as D3D11, D3D12, GL and Vulkan run them, on the
+        batches with their draws."""
+        self.eventCache = {}
+        for a in self.controller.GetRootActions():
+            self.populate_eventcache(a, '', [])
+        self.errored = False
+        self.is_secondary = False
+
+        for name in SHARED_BATCHES:
+            self.batch_base = self.find_action("Batch: " + name)
+            start = time.time()
+            with rdtest.log.auto_section(f"Upstream's shared checks: {name}"):
+                self.batch_test(self.batch_base.eventId)
+            if self.errored:
+                raise rdtest.TestFailureException(f"{name}: upstream's shared pixel history checks failed")
+            rdtest.log.success(f"{name}: upstream's shared pixel history checks pass, with D3D9's differences, "
+                               f"in {time.time() - start:.1f}s")
+
     def check_d3d9_capture(self):
         self.check_api()
 
@@ -620,6 +692,8 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
             raise rdtest.TestFailureException("D3D9 doesn't say it has pixel history")
 
         reference = self.read_reference()
+
+        self.check_shared()
 
         for batch_name, records in reference.items():
             batch = self.find_action("Batch: " + batch_name)

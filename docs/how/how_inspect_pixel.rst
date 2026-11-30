@@ -60,6 +60,24 @@ You can expand each event to see if there were multiple fragments, and see the s
 
 Right clicking will allow you to launch the shader debugger at the given event for the selected pixel. If you select a particular fragment or primitive, this will be the fragment that is debugged.
 
+.. _d3d9-pixel-history:
+
+Pixel history on D3D9
+~~~~~~~~~~~~~~~~~~~~~
+
+On D3D9 the values before and after each event are read from the GPU. A draw is listed if it rasterises anything at the pixel, whether or not its fragments then pass. Clears and ``ColorFill`` are modifications of their own; ``StretchRect``, ``UpdateSurface``, ``UpdateTexture`` and ``GenerateMipSubLevels`` are listed as direct writes.
+
+D3D9 has no primitive IDs, so a draw's fragments are found by drawing parts of it. Each fragment has its primitive, counted within its instance, its shader output and the pixel after it, with blending, depth and stencil between a draw's own fragments as the GPU did them. Up to 255 fragments are listed, as on the other APIs: past that the 255th has the pixel after the whole draw. The stencil after each fragment is known, where other APIs show it as unknown.
+
+A fragment can fail because it was culled, clipped by a user clip plane (shown as "View clipped"), scissored, masked by ``D3DRS_MULTISAMPLEMASK``, discarded by ``texkill`` or the alpha test, or failed the depth or stencil test.
+
+Some things differ from the other APIs:
+
+* Depth clipping can't be turned off on D3D9, so a draw whose fragments at the pixel are all outside the depth range isn't listed.
+* D3D9 can't tell a draw without pixel output from one with, so none is shown as having no pixel shader.
+* On a multisampled target the values are resolved, since D3D9 can't read single samples. Choosing a sample only shows whether the draw's sample mask left that sample out. A fragment's shader output is shown where it covers the pixel centre, where D3D9 runs the shader, and is unavailable otherwise. Draws that use the depth stencil there aren't split into fragments.
+* Draws aren't split into fragments on D32 and D24FS8 depth stencils, which can't be written back exactly.
+
 See Also
 --------
 
