@@ -58,6 +58,36 @@ DESIGNED = {
 }
 
 
+# How the native run says each fragment did, and the flag for it
+RESULT_FLAGS = {'passed': None, 'discarded': 'shaderDiscarded', 'depth': 'depthTestFailed',
+                'stencil': 'stencilTestFailed'}
+
+ALL_PASSED = {'*': None}
+
+# The fragments the demo's draws with several at a probe are made to have there, as (primitive,
+# result) in order, per batch. The native run has to agree. Primitives are counted in their
+# instance. Past 255 fragments the last one stands for the rest.
+DESIGNED_FRAGMENTS = {
+    ('Depth Test', (275, 258)): {'Basic': [(0, 'depth'), (1, 'passed'), (2, 'depth'), (3, 'passed'),
+                                           (4, 'passed')],
+                                 '*': [(p, 'passed') for p in range(5)]},
+    ('Overflowing', (105, 50)): {'*': [(0, 'passed'), (1, 'passed'), (2, 'passed')]},
+    ('Per-Fragment discarding', (60, 160)): {'*': [(0, 'passed'), (1, 'discarded')]},
+    # the primitive upstream's shared test expects
+    ('Simple Test', (330, 145)): {'*': [(3, 'passed')]},
+    ('Blend Layers', (224, 30)): {'*': [(0, 'passed'), (2, 'passed'), (4, 'passed')]},
+    # stencil EQUAL 1, incremented by each fragment whether it passes or not
+    ('Stencil Layers', (240, 30)): {'Basic': [(0, 'stencil'), (2, 'passed'), (4, 'stencil')],
+                                    '*': [(0, 'passed'), (2, 'passed'), (4, 'passed')]},
+    ('Discard Layers', (256, 30)): {'*': [(0, 'passed'), (2, 'discarded'), (4, 'passed'), (6, 'discarded')]},
+    ('Alpha Test Layers FF', (272, 30)): {'*': [(0, 'passed'), (2, 'discarded'), (4, 'passed')]},
+    # triangle 3 is an odd one of the strip, facing forwards
+    ('Folded Strip', (288, 30)): {'*': [(0, 'passed'), (3, 'passed')]},
+    ('Instanced Layers', (304, 30)): {'*': [(0, 'passed')] * 4},
+    ('Many Instances', (242, 54)): {'*': [(0, 'passed')] * 255},
+}
+
+
 def stage_failure(stages):
     """The flag for the first stage that leaves nothing, None if the draw passes there."""
     for i, flag in enumerate(STAGE_FLAGS):
@@ -100,16 +130,28 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
                     rec = {'marker': parts[2], 'kind': parts[3], 'depth_used': parts[4] == '1',
                            'probes': {}}
                     batches.setdefault(parts[1], []).append(rec)
-                else:
+                elif parts[0] == 'P':
                     x, y = int(parts[1]), int(parts[2])
                     rgba = int(parts[4], 16)
-                    rec['probes'][(x, y)] = {
+                    probe = rec['probes'][(x, y)] = {
                         'covered': int(parts[3]),
                         'stages': [int(v) for v in parts[7].split(',')] if parts[7] != '-' else None,
                         'col': [unorm8((rgba >> s) & 0xff) for s in (24, 16, 8, 0)],
                         'depth': float_of(int(parts[5], 16)),
                         'stencil': int(parts[6]),
+                        'frags': [],
                     }
+                else:
+                    rgba = int(parts[5], 16)
+                    probe['frags'].append({
+                        'prim': int(parts[1]),
+                        'result': parts[2],
+                        'out': [float_of(int(v, 16)) for v in parts[3].split(',')],
+                        'out_depth': float_of(int(parts[4], 16)),
+                        'col': [unorm8((rgba >> s) & 0xff) for s in (24, 16, 8, 0)],
+                        'depth': float_of(int(parts[6], 16)),
+                        'stencil': int(parts[7]),
+                    })
         if not batches:
             raise rdtest.TestFailureException("The native run recorded nothing")
         return batches
@@ -158,15 +200,117 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
 
         expected = [e for e in events if e[0] <= until_eid and
                     self.expected_listed(e[1], e[2], e[3], e[5], probe, depth_target)]
-        got = [m.eventId for m in modifs]
+        # a draw's fragments are consecutive modifications of its event
+        groups = []
+        for m in modifs:
+            if groups and groups[-1][0] == m.eventId:
+                groups[-1][1].append(m)
+            else:
+                groups.append((m.eventId, [m]))
+        got = [g[0] for g in groups]
         if got != [e[0] for e in expected]:
-            raise rdtest.TestFailureException(f"{what}: listed {[(m.eventId) for m in modifs]}, expected "
+            raise rdtest.TestFailureException(f"{what}: listed {got}, expected "
                                               f"{[(e[0], e[2]) for e in expected]}")
 
         depth_diff = 0.0
         failures = {}
-        for m, (eid, kind, marker, _, before, after) in zip(modifs, expected):
+        split = 0
+        for (_, mods), (eid, kind, marker, _, before, after) in zip(groups, expected):
             name = f"{what} event {eid} ({marker})"
+            native_frags = after['probes'][probe]['frags'] if kind == 'draw' else []
+            if not native_frags:
+                # one modification: clears, copies, draws that reach no pixel shader there, and draws
+                # to multisampled targets
+                if len(mods) != 1:
+                    raise rdtest.TestFailureException(f"{name}: {len(mods)} modifications, natively 1")
+                fails = self.check_event(name, mods[0], kind, before, after, probe, depth_target, has_depth)
+                depth_diff = max(depth_diff, fails[1])
+                if kind == 'draw':
+                    failures[fails[0] or 'passed'] = failures.get(fails[0] or 'passed', 0) + 1
+                continue
+
+            if len(mods) != len(native_frags):
+                raise rdtest.TestFailureException(f"{name}: {len(mods)} fragments, natively "
+                                                  f"{len(native_frags)}")
+            if len(mods) > 1:
+                split += 1
+            # with one fragment, it's the draw, and fails as the draw's counts say
+            if len(mods) == 1:
+                failure = stage_failure(after['probes'][probe]['stages'])
+                if RESULT_FLAGS[native_frags[0]['result']] != failure:
+                    raise rdtest.TestFailureException(f"{name}: natively the one fragment "
+                                                      f"{native_frags[0]['result']}, but the draw {failure}")
+            prev = before['probes'][probe]
+            for k, (m, f) in enumerate(zip(mods, native_frags)):
+                fname = f"{name} fragment {k}"
+                flag = RESULT_FLAGS[f['result']]
+                failures[flag or 'passed'] = failures.get(flag or 'passed', 0) + 1
+                got_flags = [fl for fl in STAGE_FLAGS + NEVER_FLAGS if getattr(m, fl)]
+                if got_flags != ([flag] if flag else []):
+                    raise rdtest.TestFailureException(f"{fname}: failed {got_flags}, natively {f['result']}")
+                if m.fragIndex != k or m.primitiveID != f['prim'] or m.unboundPS or m.directShaderWrite:
+                    raise rdtest.TestFailureException(
+                        f"{fname}: fragment {m.fragIndex} primitive {m.primitiveID}, natively primitive "
+                        f"{f['prim']} (unboundPS {m.unboundPS}, directShaderWrite {m.directShaderWrite})")
+
+                # what the shader output, nothing when it discarded
+                out = m.shaderOut
+                if f['result'] == 'discarded':
+                    if (list(out.col.uintValue) != [0, 0, 0, 0] or out.depth != -1.0 or
+                            out.stencil != -1):
+                        raise rdtest.TestFailureException(f"{fname}: discarded, but its output is "
+                                                          f"{list(out.col.floatValue)} {out.depth} {out.stencil}")
+                else:
+                    col = list(out.col.uintValue) if depth_target else list(out.col.floatValue)
+                    if col != ([0, 0, 0, 0] if depth_target else f['out']):
+                        raise rdtest.TestFailureException(f"{fname}: shader output {col}, natively {f['out']}")
+                    if has_depth:
+                        if abs(out.depth - f['out_depth']) > 1.0e-7 or out.stencil != -2:
+                            raise rdtest.TestFailureException(
+                                f"{fname}: shader output depth {out.depth} stencil {out.stencil}, natively "
+                                f"{f['out_depth']}, and stencil unknown (-2)")
+                        depth_diff = max(depth_diff, abs(out.depth - f['out_depth']))
+                    elif out.depth != -1.0 or out.stencil != -1:
+                        raise rdtest.TestFailureException(f"{fname}: shader output depth {out.depth} "
+                                                          f"{out.stencil} with no depth stencil")
+
+                # the pixel before it, the one before's after
+                for label, val, native in (('before', m.preMod, prev), ('after', m.postMod, f)):
+                    depth_diff = max(depth_diff, self.check_value(f"{fname} {label}", val, native, depth_target,
+                                                                  has_depth))
+                prev = f
+            # the last fragment leaves what the draw did
+            if prev['col'] != after['probes'][probe]['col'] or prev['depth'] != after['probes'][probe]['depth']:
+                raise rdtest.TestFailureException(f"{name}: natively, the last fragment's pixel isn't the draw's")
+
+        return len(modifs), depth_diff, failures, split
+
+    def check_value(self, name: str, val: rd.ModificationValue, native, depth_target: bool, has_depth: bool):
+        """A pixel's value against the native one: colour, and depth and stencil with a depth stencil.
+        Returns the depth's difference."""
+        if depth_target:
+            if list(val.col.uintValue) != [0, 0, 0, 0]:
+                raise rdtest.TestFailureException(f"{name}: a depth stencil's colour isn't 0")
+        else:
+            col = list(val.col.floatValue)
+            if col != native['col']:
+                raise rdtest.TestFailureException(f"{name}: colour is {col}, natively {native['col']}")
+        if depth_target or has_depth:
+            if abs(val.depth - native['depth']) > 1.0e-7 or val.stencil != native['stencil']:
+                raise rdtest.TestFailureException(f"{name}: depth and stencil are {val.depth} {val.stencil}, "
+                                                  f"natively {native['depth']} {native['stencil']}")
+            return abs(val.depth - native['depth'])
+        if val.depth != -1.0 or val.stencil != -1:
+            raise rdtest.TestFailureException(f"{name}: depth and stencil are {val.depth} {val.stencil}, "
+                                              f"expected none (-1)")
+        return 0.0
+
+    def check_event(self, name: str, m: rd.PixelModification, kind: str, before, after, probe,
+                    depth_target: bool, has_depth: bool):
+        """A modification that's a whole event. Returns why it failed (None if it passed) and the depth's
+        difference."""
+        depth_diff = 0.0
+        if True:
             if m.directShaderWrite != (kind == 'copy'):
                 raise rdtest.TestFailureException(f"{name}: directShaderWrite is {m.directShaderWrite}")
             # why a draw's fragments failed, from the native counts; clears and copies never fail
@@ -176,12 +320,13 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
                 raise rdtest.TestFailureException(f"{name}: failed {got_flags}, natively "
                                                   f"{failure or 'passed'} (samples with each stage on: "
                                                   f"{after['probes'][probe]['stages']})")
-            if kind == 'draw':
-                failures[failure or 'passed'] = failures.get(failure or 'passed', 0) + 1
-            if m.primitiveID != 0xFFFFFFFF or m.unboundPS:
-                raise rdtest.TestFailureException(f"{name}: primitive {m.primitiveID}, unboundPS {m.unboundPS}")
+            if m.primitiveID != 0xFFFFFFFF or m.unboundPS or m.fragIndex != 0:
+                raise rdtest.TestFailureException(f"{name}: primitive {m.primitiveID}, unboundPS {m.unboundPS}, "
+                                                  f"fragment {m.fragIndex}")
+            # a draw that reaches no pixel shader has no output
             if kind == 'draw' and m.shaderOut.IsValid():
-                raise rdtest.TestFailureException(f"{name}: a draw's shader output isn't known yet, but it's given")
+                raise rdtest.TestFailureException(f"{name}: a draw that isn't split into fragments has a shader "
+                                                  f"output")
 
             for label, val, rec in (('before', m.preMod, before), ('after', m.postMod, after)):
                 native = rec['probes'][probe]
@@ -204,7 +349,7 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
                     raise rdtest.TestFailureException(f"{name}: depth and stencil {label} are {val.depth} "
                                                       f"{val.stencil}, expected none (-1)")
 
-        return len(modifs), depth_diff, failures
+        return failure, depth_diff
 
     def check_designed(self, batch_name: str, events):
         """The native run's counts agree with what the demo's draws are made to do."""
@@ -222,6 +367,20 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
                     raise rdtest.TestFailureException(
                         f"{batch_name}: natively, '{marker}' at {probe} leaves {stages} with each "
                         f"stage on, but it's made to give {expected or 'passed'}")
+
+        if batch_name == 'Multisampled':
+            return
+        for (marker, probe), per_batch in DESIGNED_FRAGMENTS.items():
+            expected = per_batch.get(batch_name, per_batch['*'])
+            recs = [e[5] for e in events if e[1] == 'draw' and e[2] == marker]
+            if not recs:
+                raise rdtest.TestFailureException(f"{batch_name}: no draw '{marker}'")
+            for rec in recs:
+                got = [(f['prim'], f['result']) for f in rec['probes'][probe]['frags']]
+                if got != expected:
+                    raise rdtest.TestFailureException(
+                        f"{batch_name}: natively, '{marker}' at {probe} has the fragments {got}, but it's "
+                        f"made to have {expected}")
 
     def check_d3d9_capture(self):
         self.check_api()
@@ -271,21 +430,25 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
             probes = list(records[0]['probes'].keys())
             start = time.time()
             listed = 0
+            split = 0
             depth_diff = 0.0
             failures = {}
             for target, depth_target in targets:
                 for probe in probes:
-                    n, diff, fails = self.check_history(batch_name, events, target, depth_target, has_depth,
-                                                        probe, last.eventId)
+                    n, diff, fails, s = self.check_history(batch_name, events, target, depth_target, has_depth,
+                                                           probe, last.eventId)
                     listed += n
+                    split += s
                     depth_diff = max(depth_diff, diff)
                     for k, v in fails.items():
                         failures[k] = failures.get(k, 0) + v
             elapsed = time.time() - start
             rdtest.log.success(f"{batch_name}: {len(targets) * len(probes)} pixel histories list {listed} "
-                               f"events, each with the colour, depth and stencil the GPU had natively before "
-                               f"and after it (depth within {depth_diff:.3g}), in {elapsed:.1f}s")
-            rdtest.log.success(f"{batch_name}: the draws listed failed as they did natively: " +
+                               f"modifications, each with the colour, depth and stencil the GPU had natively "
+                               f"before and after it (depth within {depth_diff:.3g}), in {elapsed:.1f}s")
+            rdtest.log.success(f"{batch_name}: {split} draws are split into the fragments they have natively, "
+                               f"with their primitives and shader outputs")
+            rdtest.log.success(f"{batch_name}: the draws and fragments listed failed as they did natively: " +
                                ", ".join(f"{k} {v}" for k, v in sorted(failures.items())))
 
             # only the events up to the current one

@@ -56,7 +56,10 @@
 // set back afterwards.
 //
 // Pixel history reads one pixel at a time (ReadDepthStencilPixel): the draws are scissored to it,
-// and it's copied out of lo[] with a 1x1 StretchRect, which copies R32F exactly.
+// and it's copied out of lo[] with a 1x1 StretchRect, which copies R32F exactly. The targets for
+// that are kept between reads. It also writes one pixel back exactly as it was read
+// (WriteDepthStencilPixel), between drawing parts of a draw: a draw scissored to it outputs
+// oDepth = depth(l) with ZFUNC ALWAYS, and replaces the stencil with the reference.
 //
 // Replay writes them back the other way round: a full-screen draw with ZFUNC ALWAYS outputs
 // oDepth = depth(l), computed exactly as it was read, then stencil is drawn one bit at a time
@@ -241,6 +244,19 @@ float4 main(float2 vpos : VPOS) : COLOR0
 }
 )";
 
+// c0.x: the integer to write. c1: the formula (DepthFormula). For WriteDepthStencilPixel.
+const char *DepthConstPS = R"(
+float4 params : register(c0);
+float4 formula : register(c1);
+
+float4 main(out float depth : DEPTH) : COLOR0
+{
+  float l = params.x;
+  depth = (l + (l >= formula.x ? formula.y : 0.0f)) * formula.z;
+  return 0.0f;
+}
+)";
+
 rdcstr CompileShader(const char *source, const char *profile, rdcarray<DWORD> &bytecode)
 {
   HMODULE d3dcompiler = GetD3DCompiler();
@@ -355,6 +371,18 @@ void WrappedD3DDevice9::DepthReadback::Release()
   SAFE_RELEASE(decl);
   SAFE_RELEASE(depthWrite);
   SAFE_RELEASE(stencilWrite);
+  SAFE_RELEASE(depthConst);
+  ReleasePixelTargets();
+}
+
+void WrappedD3DDevice9::DepthReadback::ReleasePixelTargets()
+{
+  SAFE_RELEASE(pixelLo[0]);
+  SAFE_RELEASE(pixelLo[1]);
+  SAFE_RELEASE(pixelPassed);
+  SAFE_RELEASE(pixelOne);
+  SAFE_RELEASE(pixelSysmem);
+  pixelWidth = pixelHeight = 0;
 }
 
 bool WrappedD3DDevice9::InitDepthWrite(rdcstr &err)
@@ -371,16 +399,20 @@ bool WrappedD3DDevice9::InitDepthWrite(rdcstr &err)
 
   m_DepthReadback.triedWrite = true;
 
-  rdcarray<DWORD> depthPS, stencilPS;
+  rdcarray<DWORD> depthPS, stencilPS, constPS;
   err = CompileShader(DepthWritePS, "ps_3_0", depthPS);
   if(err.empty())
     err = CompileShader(StencilWritePS, "ps_3_0", stencilPS);
+  if(err.empty())
+    err = CompileShader(DepthConstPS, "ps_3_0", constPS);
 
   if(err.empty())
   {
     HRESULT hr = m_device->CreatePixelShader(depthPS.data(), &m_DepthReadback.depthWrite);
     if(SUCCEEDED(hr))
       hr = m_device->CreatePixelShader(stencilPS.data(), &m_DepthReadback.stencilWrite);
+    if(SUCCEEDED(hr))
+      hr = m_device->CreatePixelShader(constPS.data(), &m_DepthReadback.depthConst);
     if(FAILED(hr))
       err = StringFormat::Fmt("Couldn't create the depth write shaders: %s", ToStr(hr).c_str());
   }
@@ -391,6 +423,7 @@ bool WrappedD3DDevice9::InitDepthWrite(rdcstr &err)
     m_DepthReadback.writeError = err;
     SAFE_RELEASE(m_DepthReadback.depthWrite);
     SAFE_RELEASE(m_DepthReadback.stencilWrite);
+    SAFE_RELEASE(m_DepthReadback.depthConst);
     return false;
   }
 
@@ -647,28 +680,54 @@ rdcstr WrappedD3DDevice9::ReadDepthStencil(IDirect3DSurface9 *ds, D3D9Subresourc
   IDirect3DSurface9 *loSurf[2] = {}, *passedSurf = NULL, *msTarget = NULL, *sysmem = NULL,
                     *onePixel = NULL;
 
+  // single pixels of single sampled depth stencils keep their targets for the next read
+  DepthReadback &rb = m_DepthReadback;
+  const bool keep = pixel && samples == 1;
+  if(keep && (rb.pixelWidth != width || rb.pixelHeight != height))
+    rb.ReleasePixelTargets();
+
   HRESULT hr = S_OK;
-  for(int i = 0; i < 2 && SUCCEEDED(hr); i++)
+  if(keep && rb.pixelSysmem)
   {
-    hr = m_device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F,
-                                 D3DPOOL_DEFAULT, &lo[i], NULL);
-    if(SUCCEEDED(hr))
-      hr = lo[i]->GetSurfaceLevel(0, &loSurf[i]);
+    lo[0] = rb.pixelLo[0];
+    lo[1] = rb.pixelLo[1];
+    passed = rb.pixelPassed;
+    onePixel = rb.pixelOne;
+    sysmem = rb.pixelSysmem;
   }
-  if(SUCCEEDED(hr))
-    hr = m_device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F,
-                                 D3DPOOL_DEFAULT, &passed, NULL);
+  else
+  {
+    for(int i = 0; i < 2 && SUCCEEDED(hr); i++)
+      hr = m_device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F,
+                                   D3DPOOL_DEFAULT, &lo[i], NULL);
+    if(SUCCEEDED(hr))
+      hr = m_device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F,
+                                   D3DPOOL_DEFAULT, &passed, NULL);
+    if(SUCCEEDED(hr) && pixel)
+      hr = m_device->CreateRenderTarget(1, 1, D3DFMT_R32F, D3DMULTISAMPLE_NONE, 0, FALSE, &onePixel,
+                                        NULL);
+    if(SUCCEEDED(hr))
+      hr = m_device->CreateOffscreenPlainSurface(outWidth, outHeight, D3DFMT_R32F,
+                                                 D3DPOOL_SYSTEMMEM, &sysmem, NULL);
+    if(SUCCEEDED(hr) && keep)
+    {
+      // the cache holds the references from here
+      rb.pixelLo[0] = lo[0];
+      rb.pixelLo[1] = lo[1];
+      rb.pixelPassed = passed;
+      rb.pixelOne = onePixel;
+      rb.pixelSysmem = sysmem;
+      rb.pixelWidth = width;
+      rb.pixelHeight = height;
+    }
+  }
+  for(int i = 0; i < 2 && SUCCEEDED(hr); i++)
+    hr = lo[i]->GetSurfaceLevel(0, &loSurf[i]);
   if(SUCCEEDED(hr))
     hr = passed->GetSurfaceLevel(0, &passedSurf);
   if(SUCCEEDED(hr) && samples > 1)
     hr = m_device->CreateRenderTarget(width, height, D3DFMT_R32F, desc.MultiSampleType,
                                       desc.MultiSampleQuality, FALSE, &msTarget, NULL);
-  if(SUCCEEDED(hr) && pixel)
-    hr = m_device->CreateRenderTarget(1, 1, D3DFMT_R32F, D3DMULTISAMPLE_NONE, 0, FALSE, &onePixel,
-                                      NULL);
-  if(SUCCEEDED(hr))
-    hr = m_device->CreateOffscreenPlainSurface(outWidth, outHeight, D3DFMT_R32F, D3DPOOL_SYSTEMMEM,
-                                               &sysmem, NULL);
 
   if(FAILED(hr))
     err = StringFormat::Fmt(samples > 1 ? "Couldn't create multisampled R32F targets to read the "
@@ -889,15 +948,18 @@ rdcstr WrappedD3DDevice9::ReadDepthStencil(IDirect3DSurface9 *ds, D3D9Subresourc
   }
 
   for(int i = 0; i < 2; i++)
-  {
     SAFE_RELEASE(loSurf[i]);
-    SAFE_RELEASE(lo[i]);
-  }
   SAFE_RELEASE(passedSurf);
-  SAFE_RELEASE(passed);
   SAFE_RELEASE(msTarget);
-  SAFE_RELEASE(sysmem);
-  SAFE_RELEASE(onePixel);
+  // unless the cache holds them
+  if(!keep || sysmem == NULL || rb.pixelSysmem != sysmem)
+  {
+    SAFE_RELEASE(lo[0]);
+    SAFE_RELEASE(lo[1]);
+    SAFE_RELEASE(passed);
+    SAFE_RELEASE(sysmem);
+    SAFE_RELEASE(onePixel);
+  }
 
   if(!err.empty())
     return err;
@@ -926,10 +988,12 @@ rdcstr WrappedD3DDevice9::ReadDepthStencil(IDirect3DSurface9 *ds, D3D9Subresourc
 }
 
 rdcstr WrappedD3DDevice9::ReadDepthStencilPixel(IDirect3DSurface9 *ds, uint32_t x, uint32_t y,
-                                                uint32_t sample, float &depth, int32_t &stencil)
+                                                uint32_t sample, float &depth, int32_t &stencil,
+                                                uint32_t *raw)
 {
   depth = -1.0f;
   stencil = -1;
+  uint32_t rawValue = 0;
 
   D3DSURFACE_DESC desc = {};
   ds->GetDesc(&desc);
@@ -952,19 +1016,24 @@ rdcstr WrappedD3DDevice9::ReadDepthStencilPixel(IDirect3DSurface9 *ds, uint32_t 
       uint16_t v;
       memcpy(&v, locked.pBits, sizeof(v));
       depth = float(double(v) / 65535.0);
+      rawValue = v;
     }
     else if(desc.Format == D3DFMT_D32_LOCKABLE)
     {
       uint32_t v;
       memcpy(&v, locked.pBits, sizeof(v));
       depth = float(double(v) / 4294967295.0);
+      rawValue = v;
     }
     else
     {
       memcpy(&depth, locked.pBits, sizeof(depth));
+      memcpy(&rawValue, locked.pBits, sizeof(rawValue));
     }
 
     ds->UnlockRect();
+    if(raw)
+      *raw = rawValue;
     return rdcstr();
   }
 
@@ -1003,6 +1072,150 @@ rdcstr WrappedD3DDevice9::ReadDepthStencilPixel(IDirect3DSurface9 *ds, uint32_t 
   // D32 is read to 24 bits, and unpacked as that
   depth = float(double(d) / double((uint64_t(1) << info.depthBits) - 1));
   stencil = info.stencilBits > 0 ? int32_t(s) : -1;
+  if(raw)
+    *raw = d;
 
   return rdcstr();
+}
+
+bool WrappedD3DDevice9::CanRewriteDepthStencilPixel(D3DFORMAT format)
+{
+  if(format == D3DFMT_D16_LOCKABLE || format == D3DFMT_D32_LOCKABLE || format == D3DFMT_D32F_LOCKABLE)
+    return true;
+  // D32 is read to 24 bits, so writing that back would lose the rest
+  DepthFormatInfo info;
+  return format != D3DFMT_D32 && GetDepthFormatInfo(format, info);
+}
+
+rdcstr WrappedD3DDevice9::WriteDepthStencilPixel(IDirect3DSurface9 *ds, uint32_t x, uint32_t y,
+                                                 uint32_t raw, uint32_t stencil)
+{
+  D3DSURFACE_DESC desc = {};
+  ds->GetDesc(&desc);
+
+  if(x >= desc.Width || y >= desc.Height)
+    return "The pixel is outside the depth stencil";
+  if(!CanRewriteDepthStencilPixel(desc.Format))
+    return StringFormat::Fmt("%s pixels can't be written back exactly", ToStr(desc.Format).c_str());
+  if(desc.MultiSampleType != D3DMULTISAMPLE_NONE)
+    return "Pixels of multisampled depth stencils aren't written back";
+
+  const RECT pixelRect = {LONG(x), LONG(y), LONG(x + 1), LONG(y + 1)};
+
+  // the lockable formats are written directly, as they were read
+  if(desc.Format == D3DFMT_D16_LOCKABLE || desc.Format == D3DFMT_D32_LOCKABLE ||
+     desc.Format == D3DFMT_D32F_LOCKABLE)
+  {
+    D3DLOCKED_RECT locked = {};
+    HRESULT hr = ds->LockRect(&locked, &pixelRect, 0);
+    if(FAILED(hr))
+      return StringFormat::Fmt("Couldn't lock the depth stencil: %s", ToStr(hr).c_str());
+    if(desc.Format == D3DFMT_D16_LOCKABLE)
+    {
+      const uint16_t v = uint16_t(raw);
+      memcpy(locked.pBits, &v, sizeof(v));
+    }
+    else
+    {
+      memcpy(locked.pBits, &raw, sizeof(raw));
+    }
+    ds->UnlockRect();
+    return rdcstr();
+  }
+
+  if(m_Recording)
+    return "Couldn't write the depth stencil, a state block was being recorded";
+
+  DepthFormatInfo info;
+  GetDepthFormatInfo(desc.Format, info);
+
+  rdcstr err;
+  if(!InitDepthWrite(err))
+    return err;
+
+  // drawn with the render target bound at the event, which the depth stencil goes with
+  IDirect3DSurface9 *rt = Unwrap(m_RenderTargets[0]);
+  if(rt == NULL)
+    return "No render target is bound to draw the depth stencil's pixel with";
+
+  D3D9DeviceState before;
+  D3D9FetchDeviceState(m_device, m_InitParams.BehaviorFlags, m_LightIndices, m_PaletteNumbers,
+                       before);
+
+  const bool ownScene = SUCCEEDED(m_device->BeginScene());
+
+  for(DWORD i = 1; i < D3D9_NUM_RENDER_TARGETS; i++)
+    if(m_RenderTargets[i])
+      m_device->SetRenderTarget(i, NULL);
+  // the depth stencil may be a texture bound for sampling
+  for(uint32_t slot = 0; slot < D3D9_NUM_TEXTURE_SLOTS; slot++)
+    if(m_Bindings.textures[slot])
+      m_device->SetTexture(D3D9SlotToSampler(slot), NULL);
+
+  m_device->SetRenderTarget(0, rt);
+  m_device->SetDepthStencilSurface(ds);
+  const D3DVIEWPORT9 viewport = {0, 0, desc.Width, desc.Height, 0.0f, 1.0f};
+  m_device->SetViewport(&viewport);
+  m_device->SetScissorRect(&pixelRect);
+
+  m_device->SetVertexShader(m_DepthReadback.vs);
+  m_device->SetVertexDeclaration(m_DepthReadback.decl);
+  m_device->SetStreamSourceFreq(0, 1);
+  m_device->SetPixelShader(m_DepthReadback.depthConst);
+
+  m_device->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+  m_device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+  m_device->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+  m_device->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+  m_device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+  m_device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+  m_device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+  m_device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+  m_device->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+  m_device->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+  m_device->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+  m_device->SetRenderState(D3DRS_DEPTHBIAS, 0);
+  m_device->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0);
+  m_device->SetRenderState(D3DRS_FOGENABLE, FALSE);
+  m_device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+  m_device->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
+  m_device->SetRenderState(D3DRS_STENCILENABLE, info.stencilBits > 0 ? TRUE : FALSE);
+  m_device->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+  m_device->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_REPLACE);
+  m_device->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_REPLACE);
+  m_device->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+  m_device->SetRenderState(D3DRS_STENCILREF, stencil);
+  m_device->SetRenderState(D3DRS_STENCILWRITEMASK, 0xFF);
+  m_device->SetRenderState(D3DRS_MULTISAMPLEMASK, 0xFFFFFFFF);
+  // NVIDIA's alpha to coverage switch
+  m_device->SetRenderState(D3DRS_ADAPTIVETESS_Y, D3DFMT_UNKNOWN);
+
+  const float halfPixel[4] = {-1.0f / float(desc.Width), 1.0f / float(desc.Height), 0.0f, 0.0f};
+  m_device->SetVertexShaderConstantF(0, halfPixel, 1);
+  const float params[4] = {float(raw), 0.0f, 0.0f, 0.0f};
+  float formula[4];
+  DepthFormula(info.depthBits, true, formula);
+  m_device->SetPixelShaderConstantF(0, params, 1);
+  m_device->SetPixelShaderConstantF(1, formula, 1);
+
+  HRESULT hr =
+      m_device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, FullscreenQuad, sizeof(FullscreenVertex));
+  if(FAILED(hr))
+    err = StringFormat::Fmt("Couldn't write the depth stencil's pixel: %s", ToStr(hr).c_str());
+
+  if(ownScene)
+    m_device->EndScene();
+
+  // put everything back, the targets first since setting render target 0 resets the viewport
+  for(DWORD i = 0; i < D3D9_NUM_RENDER_TARGETS; i++)
+    if(m_RenderTargets[i] || i == 0)
+      m_device->SetRenderTarget(i, Unwrap(m_RenderTargets[i]));
+  m_device->SetDepthStencilSurface(Unwrap(m_DepthStencil));
+
+  D3D9DeviceState after;
+  D3D9FetchDeviceState(m_device, m_InitParams.BehaviorFlags, m_LightIndices, m_PaletteNumbers, after);
+  D3D9RestoreDeviceState(m_device, before, after);
+  RestoreRealBindings(before.FVF);
+
+  return err;
 }

@@ -1,0 +1,72 @@
+
+Basic colour (275, 258): 7 modifications in 0.109s
+  EID 13    Begin RenderPass       frag 0 prim - passed
+      pre (1, 1, 1, 1) -1 -1  out (0.2, 0.2, 0.2, 1) -1 -1  post (0.2, 0.2, 0.2, 1) -1 -1
+  EID 155   Background             frag 0 prim 0 passed
+      pre (0.2, 0.2, 0.2, 1) 1 0  out (1, 0, 1, 2.75) 0.95 -2  post (1, 0, 1, 1) 0.95 0
+  EID 1306  Depth Test             frag 0 prim 0 depthTestFailed
+      pre (1, 0, 1, 1) 0.95 0  out (0, 1, 0, 2.75) 0.97 -2  post (1, 0, 1, 1) 0.95 0
+  EID 1306  Depth Test             frag 1 prim 1 passed
+      pre (1, 0, 1, 1) 0.95 0  out (1, 1, 0, 2.75) 0.2 -2  post (1, 1, 0, 1) 0.2 0
+  EID 1306  Depth Test             frag 2 prim 2 depthTestFailed
+      pre (1, 1, 0, 1) 0.2 0  out (1, 0, 0, 2.75) 0.3 -2  post (1, 1, 0, 1) 0.2 0
+  EID 1306  Depth Test             frag 3 prim 3 passed
+      pre (1, 1, 0, 1) 0.2 0  out (0, 0, 1, 2.75) 0.1 -2  post (0, 0, 1, 1) 0.1 0
+  EID 1306  Depth Test             frag 4 prim 4 passed
+      pre (0, 0, 1, 1) 0.1 0  out (1, 1, 1, 2.75) 0.05000002 -2  post (1, 1, 1, 1) 0.05000002 0
+
+Basic colour (60, 160): 3 modifications in 0.075s
+  EID 13    Begin RenderPass       frag 0 prim - passed
+      pre (1, 1, 1, 1) -1 -1  out (0.2, 0.2, 0.2, 1) -1 -1  post (0.2, 0.2, 0.2, 1) -1 -1
+  EID 1504  Per-Fragment discarding frag 0 prim 0 passed
+      pre (0.2, 0.2, 0.2, 1) 1 0  out (1, 1, 1, 2.75) 0.33 -2  post (1, 1, 1, 1) 0.33 0
+  EID 1504  Per-Fragment discarding frag 1 prim 1 shaderDiscarded
+      pre (1, 1, 1, 1) 0.33 0  out (0, 0, 0, 0) -1 -1  post (1, 1, 1, 1) 0.33 0
+
+Basic colour (105, 50): 4 modifications in 0.077s
+  EID 13    Begin RenderPass       frag 0 prim - passed
+      pre (0, 0, 1, 1) -1 -1  out (0.2, 0.2, 0.2, 1) -1 -1  post (0.2, 0.2, 0.2, 1) -1 -1
+  EID 1471  Overflowing            frag 0 prim 0 passed
+      pre (0.2, 0.2, 0.2, 1) 1 0  out (1e+05, 0, 0, 2.75) 0.33 -2  post (1, 0, 0, 1) 0.33 0
+  EID 1471  Overflowing            frag 1 prim 1 passed
+      pre (1, 0, 0, 1) 0.33 0  out (0, 1e+05, 0, 2.75) 0.33 -2  post (0, 1, 0, 1) 0.33 0
+  EID 1471  Overflowing            frag 2 prim 2 passed
+      pre (0, 1, 0, 1) 0.33 0  out (0, 0, 1e+05, 2.75) 0.33 -2  post (0, 0, 1, 1) 0.33 0
+
+Basic colour (170, 140): 5 modifications in 0.082s
+  EID 13    Begin RenderPass       frag 0 prim - passed
+      pre (1, 0, 0, 1) -1 -1  out (0.2, 0.2, 0.2, 1) -1 -1  post (0.2, 0.2, 0.2, 1) -1 -1
+  EID 89    Unbound Shader         frag 0 prim 0 passed
+      pre (0.2, 0.2, 0.2, 1) 1 0  out (1, 0, 0, 1) 0.9 -2  post (1, 0, 0, 1) 0.9 51
+  EID 122   Stencil Write          frag 0 prim 0 passed
+      pre (1, 0, 0, 1) 0.9 51  out (1, 0, 0, 2.75) 0.9 -2  post (1, 0, 0, 1) 0.9 85
+  EID 155   Background             frag 0 prim 0 depthTestFailed
+      pre (1, 0, 0, 1) 0.9 85  out (1, 0, 1, 2.75) 0.95 -2  post (1, 0, 0, 1) 0.9 85
+  EID 1167  Simple Test            frag 0 prim 0 stencilTestFailed
+      pre (1, 0, 0, 1) 0.9 85  out (0.1776, 0.1776, 0.1776, 2.75) 0.5000001 -2  post (1, 0, 0, 1) 0.9 85
+
+Basic colour (330, 145): 2 modifications in 0.077s
+  EID 13    Begin RenderPass       frag 0 prim - passed
+      pre (0, 0, 0, 1) -1 -1  out (0.2, 0.2, 0.2, 1) -1 -1  post (0.2, 0.2, 0.2, 1) -1 -1
+  EID 1167  Simple Test            frag 0 prim 3 passed
+      pre (0.2, 0.2, 0.2, 1) 1 0  out (0, 0, 0, 2.75) 0.8317668 -2  post (0, 0, 0, 1) 0.8317668 85
+
+Basic colour (60, 50): 2 modifications in 0.074s
+
+Basic colour (60, 130): 301 modifications in 0.780s
+
+Basic depth stencil (275, 258): 7 modifications in 0.084s
+  EID 14    Begin RenderPass       frag 0 prim - passed
+      pre (0, 0, 0, 0) 0.05000002 0  out (0, 0, 0, 0) 1 0  post (0, 0, 0, 0) 1 0
+  EID 155   Background             frag 0 prim 0 passed
+      pre (0, 0, 0, 0) 1 0  out (0, 0, 0, 0) 0.95 -2  post (0, 0, 0, 0) 0.95 0
+  EID 1306  Depth Test             frag 0 prim 0 depthTestFailed
+      pre (0, 0, 0, 0) 0.95 0  out (0, 0, 0, 0) 0.97 -2  post (0, 0, 0, 0) 0.95 0
+  EID 1306  Depth Test             frag 1 prim 1 passed
+      pre (0, 0, 0, 0) 0.95 0  out (0, 0, 0, 0) 0.2 -2  post (0, 0, 0, 0) 0.2 0
+  EID 1306  Depth Test             frag 2 prim 2 depthTestFailed
+      pre (0, 0, 0, 0) 0.2 0  out (0, 0, 0, 0) 0.3 -2  post (0, 0, 0, 0) 0.2 0
+  EID 1306  Depth Test             frag 3 prim 3 passed
+      pre (0, 0, 0, 0) 0.2 0  out (0, 0, 0, 0) 0.1 -2  post (0, 0, 0, 0) 0.1 0
+  EID 1306  Depth Test             frag 4 prim 4 passed
+      pre (0, 0, 0, 0) 0.1 0  out (0, 0, 0, 0) 0.05000002 -2  post (0, 0, 0, 0) 0.05000002 0

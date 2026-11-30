@@ -223,9 +223,16 @@ public:
   }
   // one pixel of a depth stencil, read with the depth and stencil tests (d3d9_depth.cpp): depth
   // as 0-1, and stencil, or -1 when the format has none. sample is ignored unless it's
-  // multisampled. Returns why it couldn't be read, or nothing.
+  // multisampled. Returns why it couldn't be read, or nothing. raw, if given, gets the stored depth
+  // as WriteDepthStencilPixel takes it.
   rdcstr ReadDepthStencilPixel(IDirect3DSurface9 *realDS, uint32_t x, uint32_t y, uint32_t sample,
-                               float &depth, int32_t &stencil);
+                               float &depth, int32_t &stencil, uint32_t *raw = NULL);
+  // writes one pixel of a single sampled depth stencil exactly as ReadDepthStencilPixel read it,
+  // raw depth and stencil, with a draw scissored to it (or a lock). The device's state is kept.
+  rdcstr WriteDepthStencilPixel(IDirect3DSurface9 *realDS, uint32_t x, uint32_t y, uint32_t raw,
+                                uint32_t stencil);
+  // whether WriteDepthStencilPixel can put back what ReadDepthStencilPixel reads of this format
+  static bool CanRewriteDepthStencilPixel(D3DFORMAT format);
   SDFile *DetachStructuredFile();
   // drops the references replay holds on the objects it created
   void ReleaseReplayObjects();
@@ -893,7 +900,17 @@ private:
     rdcstr writeError;
     IDirect3DPixelShader9 *depthWrite = NULL;
     IDirect3DPixelShader9 *stencilWrite = NULL;
+    // one constant depth, for WriteDepthStencilPixel
+    IDirect3DPixelShader9 *depthConst = NULL;
+    // the targets reading single pixels of single sampled depth stencils of this size uses, kept
+    // since pixel history reads many
+    UINT pixelWidth = 0, pixelHeight = 0;
+    IDirect3DTexture9 *pixelLo[2] = {};
+    IDirect3DTexture9 *pixelPassed = NULL;
+    IDirect3DSurface9 *pixelOne = NULL;
+    IDirect3DSurface9 *pixelSysmem = NULL;
 
+    void ReleasePixelTargets();
     void Release();
   } m_DepthReadback;
 

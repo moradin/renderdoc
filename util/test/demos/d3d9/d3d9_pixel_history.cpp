@@ -23,6 +23,7 @@
  ******************************************************************************/
 
 #include <functional>
+#include <map>
 #include "d3d9_test.h"
 
 typedef HRESULT(WINAPI *pD3DAssemble)(LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName,
@@ -43,13 +44,14 @@ RD_TEST(D3D9_Pixel_History, D3D9GraphicsTest)
       "Tests pixel history. Each batch draws D3D11_Pixel_History's draws (the shared PixelHistory "
       "vertices, with the same markers where D3D9 has the feature), then D3D9's own writes: clears "
       "with rects and with the viewport and scissor, ColorFill, StretchRect, UpdateSurface, a "
-      "fixed function draw and an indexed one, and draws that fail D3D9's tests: the alpha test "
-      "(fixed function and ps_3_0), texkill (ps_1_1 and ps_2_0), two-sided stencil, a user clip "
-      "plane and the sample mask. A third, 4x multisampled batch has only the clear and those "
-      "draws. Run natively, its third frame records each probe pixel before the batch and after "
-      "every event (colour, depth and stencil, and for draws what they rasterise there as each "
-      "stage of the pipeline is turned on) in D3D9_Pixel_History_reference.txt in its tmp "
-      "folder.";
+      "fixed function draw and an indexed one, draws that fail D3D9's tests (the alpha test, "
+      "texkill, two-sided stencil, a user clip plane and the sample mask), and draws with several "
+      "fragments at a pixel (blended, stencil and discarded layers, a strip, instances). A third, "
+      "4x multisampled batch has only the clear and the failing draws. Run natively, its third "
+      "frame records each probe pixel before the batch and after every event (colour, depth and "
+      "stencil, for draws what they rasterise there as each stage of the pipeline is turned on, "
+      "and each fragment's primitive, shader output and the pixel after it) in "
+      "D3D9_Pixel_History_reference.txt in its tmp folder.";
 
   // the vertices' colours, as D3D11_Pixel_History's ProcessColor: negative is an overflow
   const std::string common = R"EOSHADER(
@@ -139,6 +141,17 @@ float4 main(float4 col : COLOR0, float4 kill : TEXCOORD0) : COLOR0
 
   const std::string killPixel11Asm = "ps_1_1\ntexkill t0\nmov r0, v0\n";
 
+  // the instanced fragment tests: the colour is the instance's
+  const std::string instVertex = R"EOSHADER(
+
+float4 main(float3 pos : POSITION, float4 inst : TEXCOORD1, out float4 outCol : TEXCOORD0) : POSITION
+{
+  outCol = inst;
+  return float4(pos, 1.0f);
+}
+
+)EOSHADER";
+
   // the native run's own shaders: a constant colour for the coverage queries, as pixel history's
   const std::string whitePixel = R"EOSHADER(
 
@@ -193,10 +206,15 @@ float4 main() : COLOR0
   // The failure tests' draws are in columns of two 12x12 squares, from x = 20 every 20 pixels: one
   // that fails, at y 262 to 274, and one that passes, at y 276 to 288
   static constexpr int NumTestColumns = 8;
+  // The fragment tests' draws are 12x12 squares from x = 222 every 16 pixels at y 22 to 34, each
+  // probed at (2, 8) into it, which only the square's first triangle covers. The last is at (240,
+  // 46).
+  static constexpr int NumFragmentColumns = 6;
+  static constexpr int NumFragmentProbes = NumFragmentColumns + 1;
 
   // the pixels the shared Pixel_History test looks at, then D3D9's own writes' ones, then the
-  // failure tests' (a failing and a passing one per column)
-  static constexpr int NumProbes = 24 + NumTestColumns * 2;
+  // failure tests' (a failing and a passing one per column), then the fragment tests'
+  static constexpr int NumProbes = 24 + NumTestColumns * 2 + NumFragmentProbes;
   const int Probes[NumProbes][2] = {
       {110, 100},
       {170, 140},
@@ -240,6 +258,14 @@ float4 main() : COLOR0
       {146, 282},
       {166, 268},
       {166, 282},
+      // the fragment tests
+      {224, 30},
+      {240, 30},
+      {256, 30},
+      {272, 30},
+      {288, 30},
+      {304, 30},
+      {242, 54},
   };
 
   // what D3D9_Pixel_History.py mirrors to know where the clears and copies write
@@ -249,6 +275,10 @@ float4 main() : COLOR0
   const RECT FillRect = {360, 20, 380, 40};
   const RECT StretchDest = {320, 20, 340, 40};
   const POINT UpdateDest = {25, 25};
+
+  // as on the other APIs, which count fragments in 8 bits of stencil: past that the last one stands
+  // for the rest
+  static constexpr size_t MaxFragments = 255;
 
   struct State
   {
@@ -265,6 +295,8 @@ float4 main() : COLOR0
     DWORD ref = 0x55;
     DWORD readMask = 0xff;
     DWORD writeMask = 0xff;
+    DWORD stencilFailOp = D3DSTENCILOP_KEEP;
+    DWORD stencilPassOp = D3DSTENCILOP_REPLACE;
     DWORD colourWrite = 0xf;
     // the alpha test is GREATER than 0x80
     BOOL alphaTest = FALSE;
@@ -272,6 +304,8 @@ float4 main() : COLOR0
     DWORD ccwStencilFunc = D3DCMP_ALWAYS;
     DWORD clipPlanes = 0;
     DWORD sampleMask = ~0U;
+    // SRCALPHA, INVSRCALPHA
+    BOOL blend = FALSE;
   };
 
   struct Batch
@@ -290,6 +324,41 @@ float4 main() : COLOR0
   // clip planes, the scissor test, the sample mask, the pixel shader with the alpha test, the depth
   // test and the stencil test
   static constexpr int NumStages = 8;
+  enum
+  {
+    Stage_Rasterise,
+    Stage_Cull,
+    Stage_ClipPlanes,
+    Stage_Scissor,
+    Stage_SampleMask,
+    Stage_Shader,
+    Stage_Depth,
+    Stage_Stencil,
+  };
+
+  // One fragment of a draw at a probe, natively: one per primitive that reaches the pixel shader
+  // there, in the order the GPU draws them
+  struct FragValue
+  {
+    // its primitive, in its instance
+    UINT prim = 0;
+    // passed, or why it failed
+    enum
+    {
+      Passed,
+      Discarded,
+      DepthFailed,
+      StencilFailed,
+    } result = Passed;
+    // what the shader output, unless it was discarded: colour, and depth as the depth stencil
+    // stores it
+    float out[4] = {};
+    float outDepth = -1.0f;
+    // the pixel after it
+    uint32_t rgba = 0;
+    float depth = -1.0f;
+    int stencil = -1;
+  };
 
   // one probe's values before the batch or after an event, natively
   struct ProbeValue
@@ -301,6 +370,8 @@ float4 main() : COLOR0
     uint32_t rgba = 0;
     float depth = -1.0f;
     int stencil = -1;
+    // for draws to single sampled targets
+    std::vector<FragValue> frags;
   };
 
   struct Record
@@ -319,12 +390,20 @@ float4 main() : COLOR0
   State cur;
   Batch *curBatch = NULL;
 
+  // The batch's steps so far, when recording: state changes and events, which the native run
+  // repeats from the batch's start to have the targets as they were before a draw
+  std::vector<std::function<void()>> steps;
+
   IDirect3DVertexShader9Ptr quadVS;
   IDirect3DPixelShader9Ptr whitePS2, whitePS3, depthPS, bitPS;
   IDirect3DVertexDeclaration9Ptr quadDecl;
   IDirect3DQuery9Ptr occlusion;
   IDirect3DStateBlock9Ptr saved;
   IDirect3DSurface9Ptr colourSys, resolveRT, depthRT, depthSys, stencilRT, stencilSys;
+  // shader outputs: a float target, and a scratch depth stencil for their depth
+  IDirect3DSurface9Ptr outRT, outSys;
+  IDirect3DTexture9Ptr outDepthTex;
+  IDirect3DSurface9Ptr outDepth;
 
   void Marker(const std::string &name)
   {
@@ -332,7 +411,21 @@ float4 main() : COLOR0
     curMarker = name;
   }
 
-  void SetState(const State &s)
+  // a state change of the batch, kept to be repeated
+  void Do(const std::function<void()> &fn)
+  {
+    if(recording)
+      steps.push_back(fn);
+    fn();
+  }
+
+  void ReplaySteps()
+  {
+    for(const std::function<void()> &fn : steps)
+      fn();
+  }
+
+  void ApplyState(const State &s)
   {
     cur = s;
     const bool hasDepth = curBatch && curBatch->depth;
@@ -347,9 +440,9 @@ float4 main() : COLOR0
     dev->SetRenderState(D3DRS_STENCILREF, s.ref);
     dev->SetRenderState(D3DRS_STENCILMASK, s.readMask);
     dev->SetRenderState(D3DRS_STENCILWRITEMASK, s.writeMask);
-    dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+    dev->SetRenderState(D3DRS_STENCILFAIL, s.stencilFailOp);
     dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
-    dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+    dev->SetRenderState(D3DRS_STENCILPASS, s.stencilPassOp);
     dev->SetRenderState(D3DRS_COLORWRITEENABLE, s.colourWrite);
     dev->SetRenderState(D3DRS_ALPHATESTENABLE, s.alphaTest);
     dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
@@ -361,71 +454,88 @@ float4 main() : COLOR0
     dev->SetRenderState(D3DRS_CCW_STENCILPASS, D3DSTENCILOP_REPLACE);
     dev->SetRenderState(D3DRS_CLIPPLANEENABLE, s.clipPlanes);
     dev->SetRenderState(D3DRS_MULTISAMPLEMASK, s.sampleMask);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, s.blend);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+  }
+
+  void SetState(const State &s)
+  {
+    Do([this, s]() { ApplyState(s); });
+  }
+
+  // What draw leaves at a probe natively with the stages of the pipeline up to stage turned on, as
+  // pixel history's queries do. Nothing is written.
+  DWORD Query(const std::function<void()> &draw, int vsModel, int probe, int stage)
+  {
+    saved->Capture();
+
+    DWORD cull = 0, clipPlanes = 0, sampleMask = 0, alphaTest = 0, zenable = 0, stencil = 0,
+          twoSided = 0;
+    dev->GetRenderState(D3DRS_CULLMODE, &cull);
+    dev->GetRenderState(D3DRS_CLIPPLANEENABLE, &clipPlanes);
+    dev->GetRenderState(D3DRS_MULTISAMPLEMASK, &sampleMask);
+    dev->GetRenderState(D3DRS_ALPHATESTENABLE, &alphaTest);
+    dev->GetRenderState(D3DRS_ZENABLE, &zenable);
+    dev->GetRenderState(D3DRS_STENCILENABLE, &stencil);
+    dev->GetRenderState(D3DRS_TWOSIDEDSTENCILMODE, &twoSided);
+    IDirect3DPixelShader9Ptr ps;
+    dev->GetPixelShader(&ps);
+
+    const int px = Probes[probe][0], py = Probes[probe][1];
+    const RECT rect = {px, py, px + 1, py + 1};
+
+    IDirect3DPixelShader9 *white = vsModel >= 3 ? whitePS3 : whitePS2;
+    dev->SetPixelShader(stage >= Stage_Shader ? ps.GetInterfacePtr() : white);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, stage >= Stage_Shader ? alphaTest : FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, stage >= Stage_Cull ? cull : D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_CLIPPLANEENABLE, stage >= Stage_ClipPlanes ? clipPlanes : 0);
+    dev->SetRenderState(D3DRS_MULTISAMPLEMASK, stage >= Stage_SampleMask ? sampleMask : ~0U);
+    dev->SetRenderState(D3DRS_ZENABLE, stage >= Stage_Depth ? zenable : D3DZB_FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, stage >= Stage_Stencil ? stencil : FALSE);
+    dev->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, stage >= Stage_Stencil ? twoSided : FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+    dev->SetScissorRect(&rect);
+
+    occlusion->Issue(D3DISSUE_BEGIN);
+    draw();
+    occlusion->Issue(D3DISSUE_END);
+
+    DWORD samples = 0;
+    while(occlusion->GetData(&samples, sizeof(samples), D3DGETDATA_FLUSH) == S_FALSE)
+    {
+    }
+
+    saved->Apply();
+    return samples;
   }
 
   // What a draw leaves at a probe natively, with the stages of the pipeline up to each turned on
   // (NumStages): pixel history's queries. Nothing is written.
   void Stages(const std::function<void()> &draw, int vsModel, int probe, DWORD out[NumStages])
   {
-    saved->Capture();
-
-    DWORD cull = 0, clipPlanes = 0, scissorTest = 0, sampleMask = 0, alphaTest = 0, zenable = 0,
-          stencil = 0, twoSided = 0;
-    dev->GetRenderState(D3DRS_CULLMODE, &cull);
-    dev->GetRenderState(D3DRS_CLIPPLANEENABLE, &clipPlanes);
+    DWORD scissorTest = 0;
     dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissorTest);
-    dev->GetRenderState(D3DRS_MULTISAMPLEMASK, &sampleMask);
-    dev->GetRenderState(D3DRS_ALPHATESTENABLE, &alphaTest);
-    dev->GetRenderState(D3DRS_ZENABLE, &zenable);
-    dev->GetRenderState(D3DRS_STENCILENABLE, &stencil);
-    dev->GetRenderState(D3DRS_TWOSIDEDSTENCILMODE, &twoSided);
     RECT scissor = {};
     dev->GetScissorRect(&scissor);
-    IDirect3DPixelShader9Ptr ps;
-    dev->GetPixelShader(&ps);
 
     const int px = Probes[probe][0], py = Probes[probe][1];
     // the scissor test, with the pixel's own rect
     const bool inScissor = !scissorTest || (px >= scissor.left && px < scissor.right &&
                                             py >= scissor.top && py < scissor.bottom);
-    const RECT rect = {px, py, px + 1, py + 1};
 
     for(int s = 0; s < NumStages; s++)
     {
-      if((s > 0 && out[s - 1] == 0) || (s >= 3 && !inScissor))
-      {
+      if((s > 0 && out[s - 1] == 0) || (s >= Stage_Scissor && !inScissor))
         out[s] = 0;
-        continue;
-      }
-
-      IDirect3DPixelShader9 *white = vsModel >= 3 ? whitePS3 : whitePS2;
-      dev->SetPixelShader(s >= 5 ? ps.GetInterfacePtr() : white);
-      dev->SetRenderState(D3DRS_ALPHATESTENABLE, s >= 5 ? alphaTest : FALSE);
-      dev->SetRenderState(D3DRS_CULLMODE, s >= 1 ? cull : D3DCULL_NONE);
-      dev->SetRenderState(D3DRS_CLIPPLANEENABLE, s >= 2 ? clipPlanes : 0);
-      dev->SetRenderState(D3DRS_MULTISAMPLEMASK, s >= 4 ? sampleMask : ~0U);
-      dev->SetRenderState(D3DRS_ZENABLE, s >= 6 ? zenable : D3DZB_FALSE);
-      dev->SetRenderState(D3DRS_STENCILENABLE, s >= 7 ? stencil : FALSE);
-      dev->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, s >= 7 ? twoSided : FALSE);
-      dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-      dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
-      dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-      dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
-      dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
-      dev->SetScissorRect(&rect);
-
-      occlusion->Issue(D3DISSUE_BEGIN);
-      draw();
-      occlusion->Issue(D3DISSUE_END);
-
-      DWORD samples = 0;
-      while(occlusion->GetData(&samples, sizeof(samples), D3DGETDATA_FLUSH) == S_FALSE)
-      {
-      }
-      out[s] = samples;
+      else
+        out[s] = Query(draw, vsModel, probe, s);
     }
-
-    saved->Apply();
   }
 
   void DrawQuad()
@@ -439,23 +549,19 @@ float4 main() : COLOR0
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0]));
   }
 
-  // the probes' values now, natively
-  void ReadProbes(ProbeValue out[NumProbes])
+  // the state that reading back draws with
+  void ReadState()
   {
-    saved->Capture();
-    IDirect3DSurface9Ptr rt[4], ds;
-    for(DWORD i = 0; i < 4; i++)
-      dev->GetRenderTarget(i, &rt[i]);
-    dev->GetDepthStencilSurface(&ds);
-
     dev->SetVertexShader(quadVS);
     dev->SetVertexDeclaration(quadDecl);
     dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
     dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
     dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
     dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
     dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
     dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
     dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
@@ -465,6 +571,44 @@ float4 main() : COLOR0
     dev->SetRenderState(D3DRS_MULTISAMPLEMASK, ~0U);
     for(DWORD i = 1; i < 4; i++)
       dev->SetRenderTarget(i, NULL);
+  }
+
+  // an INTZ depth stencil's depth at the probes, sampled. Call with ReadState set.
+  void ReadDepth(IDirect3DTexture9 * tex, float out[NumProbes])
+  {
+    dev->SetRenderTarget(0, depthRT);
+    dev->SetDepthStencilSurface(NULL);
+    dev->SetPixelShader(depthPS);
+    const float invSize[4] = {1.0f / screenWidth, 1.0f / screenHeight, 0.0f, 0.0f};
+    dev->SetPixelShaderConstantF(0, invSize, 1);
+    dev->SetTexture(0, tex);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    DrawQuad();
+    dev->SetTexture(0, NULL);
+
+    dev->EndScene();
+    CHECK_HR(dev->GetRenderTargetData(depthRT, depthSys));
+    D3DLOCKED_RECT depth = {};
+    CHECK_HR(depthSys->LockRect(&depth, NULL, D3DLOCK_READONLY));
+    for(int p = 0; p < NumProbes; p++)
+      memcpy(&out[p], (const byte *)depth.pBits + Probes[p][1] * depth.Pitch + Probes[p][0] * 4,
+             sizeof(float));
+    depthSys->UnlockRect();
+    dev->BeginScene();
+  }
+
+  // the probes' values now, natively
+  void ReadProbes(ProbeValue out[NumProbes])
+  {
+    saved->Capture();
+    IDirect3DSurface9Ptr rt[4], ds;
+    for(DWORD i = 0; i < 4; i++)
+      dev->GetRenderTarget(i, &rt[i]);
+    dev->GetDepthStencilSurface(&ds);
+
+    ReadState();
 
     const bool hasDepth = curBatch->depth;
     if(hasDepth)
@@ -491,18 +635,10 @@ float4 main() : COLOR0
       dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
       dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
 
-      // depth, sampled
-      dev->SetRenderTarget(0, depthRT);
-      dev->SetDepthStencilSurface(NULL);
-      dev->SetPixelShader(depthPS);
-      const float invSize[4] = {1.0f / screenWidth, 1.0f / screenHeight, 0.0f, 0.0f};
-      dev->SetPixelShaderConstantF(0, invSize, 1);
-      dev->SetTexture(0, curBatch->depthTex);
-      dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-      dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-      dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-      DrawQuad();
-      dev->SetTexture(0, NULL);
+      float depths[NumProbes];
+      ReadDepth(curBatch->depthTex, depths);
+      for(int p = 0; p < NumProbes; p++)
+        out[p].depth = depths[p];
     }
 
     dev->EndScene();
@@ -518,18 +654,12 @@ float4 main() : COLOR0
       CHECK_HR(dev->GetRenderTargetData(curBatch->col, colourSys));
     }
     if(hasDepth)
-    {
       CHECK_HR(dev->GetRenderTargetData(stencilRT, stencilSys));
-      CHECK_HR(dev->GetRenderTargetData(depthRT, depthSys));
-    }
 
-    D3DLOCKED_RECT colour = {}, stencil = {}, depth = {};
+    D3DLOCKED_RECT colour = {}, stencil = {};
     CHECK_HR(colourSys->LockRect(&colour, NULL, D3DLOCK_READONLY));
     if(hasDepth)
-    {
       CHECK_HR(stencilSys->LockRect(&stencil, NULL, D3DLOCK_READONLY));
-      CHECK_HR(depthSys->LockRect(&depth, NULL, D3DLOCK_READONLY));
-    }
     for(int p = 0; p < NumProbes; p++)
     {
       const int x = Probes[p][0], y = Probes[p][1];
@@ -540,15 +670,11 @@ float4 main() : COLOR0
       {
         const byte *s = (const byte *)stencil.pBits + y * stencil.Pitch + x * 4;
         out[p].stencil = s[2];
-        memcpy(&out[p].depth, (const byte *)depth.pBits + y * depth.Pitch + x * 4, sizeof(float));
       }
     }
     colourSys->UnlockRect();
     if(hasDepth)
-    {
       stencilSys->UnlockRect();
-      depthSys->UnlockRect();
-    }
 
     dev->BeginScene();
 
@@ -559,9 +685,265 @@ float4 main() : COLOR0
     saved->Apply();
   }
 
+  // What each (probe, primitives) in draws outputs, natively: the draw's first n primitives drawn
+  // to a float target with blending off, colour writes on and the depth test ALWAYS writing a
+  // scratch depth stencil, scissored to the probe. The pixel shader's output there is the last
+  // fragment's that it didn't discard. The batch's targets aren't touched.
+  struct Float4
+  {
+    float v[4];
+  };
+
+  void ShaderOutputs(const std::function<void(UINT)> &prefix,
+                     const std::vector<std::pair<int, UINT>> &draws, Float4 *out, float *outDepths)
+  {
+    saved->Capture();
+    IDirect3DSurface9Ptr rt[4], ds;
+    for(DWORD i = 0; i < 4; i++)
+      dev->GetRenderTarget(i, &rt[i]);
+    dev->GetDepthStencilSurface(&ds);
+    D3DVIEWPORT9 vp = {};
+    dev->GetViewport(&vp);
+
+    const bool hasDepth = curBatch->depth;
+    dev->SetRenderTarget(0, outRT);
+    dev->SetDepthStencilSurface(hasDepth ? outDepth.GetInterfacePtr() : NULL);
+    dev->SetViewport(&vp);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, hasDepth ? D3DZB_TRUE : D3DZB_FALSE);
+    dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+
+    // one at a time, since a probe can have several
+    for(size_t i = 0; i < draws.size(); i++)
+    {
+      const int p = draws[i].first;
+      const RECT rect = {Probes[p][0], Probes[p][1], Probes[p][0] + 1, Probes[p][1] + 1};
+      dev->SetScissorRect(&rect);
+      prefix(draws[i].second);
+
+      dev->EndScene();
+      CHECK_HR(dev->GetRenderTargetData(outRT, outSys));
+      D3DLOCKED_RECT locked = {};
+      CHECK_HR(outSys->LockRect(&locked, NULL, D3DLOCK_READONLY));
+      memcpy(out[i].v, (const byte *)locked.pBits + Probes[p][1] * locked.Pitch + Probes[p][0] * 16,
+             sizeof(float) * 4);
+      outSys->UnlockRect();
+      dev->BeginScene();
+
+      outDepths[i] = -1.0f;
+      if(hasDepth)
+      {
+        IDirect3DStateBlock9Ptr drawState;
+        CHECK_HR(dev->CreateStateBlock(D3DSBT_ALL, &drawState));
+        ReadState();
+        float depths[NumProbes];
+        ReadDepth(outDepthTex, depths);
+        outDepths[i] = depths[p];
+        dev->SetRenderTarget(0, outRT);
+        dev->SetDepthStencilSurface(outDepth);
+        drawState->Apply();
+      }
+    }
+
+    // the targets first, since setting render target 0 resets the viewport and scissor rect
+    for(DWORD i = 0; i < 4; i++)
+      dev->SetRenderTarget(i, rt[i]);
+    dev->SetDepthStencilSurface(ds);
+    saved->Apply();
+  }
+
+  static bool Compare(DWORD func, float a, float b)
+  {
+    switch(func)
+    {
+      case D3DCMP_NEVER: return false;
+      case D3DCMP_LESS: return a < b;
+      case D3DCMP_EQUAL: return a == b;
+      case D3DCMP_LESSEQUAL: return a <= b;
+      case D3DCMP_GREATER: return a > b;
+      case D3DCMP_NOTEQUAL: return a != b;
+      case D3DCMP_GREATEREQUAL: return a >= b;
+      default: return true;
+    }
+  }
+
+  // Each probe's fragments of a draw, natively, before it's issued: the primitives that reach the
+  // pixel shader there (the counts of the draw's first n primitives growing), whether the shader
+  // kept each, what it output, and, when there are several, the pixel after each: the batch is
+  // repeated from its start and the primitives up to it drawn, scissored to the probe, inside an
+  // occlusion query that says whether it passed. Then the batch is repeated once more, to be as
+  // it was before the draw.
+  void Fragments(const std::function<void(UINT)> &prefix, UINT total, UINT perInstance,
+                 const ProbeValue before[NumProbes], ProbeValue out[NumProbes])
+  {
+    const int vsModel = cur.vsModel;
+    const bool hasDepth = curBatch->depth;
+    DWORD alphaTest = 0, zenable = 0, zfunc = 0, stencil = 0;
+    dev->GetRenderState(D3DRS_ALPHATESTENABLE, &alphaTest);
+    dev->GetRenderState(D3DRS_ZENABLE, &zenable);
+    dev->GetRenderState(D3DRS_ZFUNC, &zfunc);
+    dev->GetRenderState(D3DRS_STENCILENABLE, &stencil);
+    IDirect3DPixelShader9Ptr ps;
+    dev->GetPixelShader(&ps);
+    const bool canDiscard = ps || alphaTest;
+
+    // the primitives reaching each probe, the global index into the draw
+    std::vector<UINT> prims[NumProbes];
+    for(int p = 0; p < NumProbes; p++)
+    {
+      const DWORD reached = out[p].stages[Stage_SampleMask];
+      DWORD last = 0;
+      for(UINT n = 1; n <= total && last < reached; n++)
+      {
+        const DWORD c = Query([&]() { prefix(n); }, vsModel, p, Stage_SampleMask);
+        if(c > last)
+          prims[p].push_back(n - 1);
+        last = c;
+      }
+      if(last != reached)
+        TEST_ERROR("'%s' drawn in parts reaches (%d, %d) %u times, the whole draw %u",
+                   curMarker.c_str(), Probes[p][0], Probes[p][1], last, reached);
+      if(prims[p].size() > MaxFragments)
+      {
+        const UINT lastPrim = prims[p].back();
+        prims[p].resize(MaxFragments - 1);
+        prims[p].push_back(lastPrim);
+      }
+    }
+
+    // what the shader kept, and output
+    std::vector<std::pair<int, UINT>> outDraws;
+    std::vector<bool> discarded[NumProbes];
+    for(int p = 0; p < NumProbes; p++)
+    {
+      DWORD keptBefore = 0;
+      for(size_t k = 0; k < prims[p].size(); k++)
+      {
+        const UINT n = prims[p][k] + 1;
+        bool killed = false;
+        if(canDiscard)
+        {
+          const DWORD kept = Query([&]() { prefix(n); }, vsModel, p, Stage_Shader);
+          killed = kept == keptBefore;
+          keptBefore = kept;
+        }
+        discarded[p].push_back(killed);
+        if(!killed)
+          outDraws.push_back({p, n});
+      }
+    }
+    std::vector<Float4> outCols(outDraws.size());
+    std::vector<float> outDepths(outDraws.size());
+    if(!outDraws.empty())
+      ShaderOutputs(prefix, outDraws, outCols.data(), outDepths.data());
+
+    // the pixel after each fragment, for probes with several: grouped by the primitives drawn
+    std::map<UINT, std::vector<std::pair<int, size_t>>> byPrefix;
+    for(int p = 0; p < NumProbes; p++)
+      if(prims[p].size() > 1)
+        for(size_t k = 0; k < prims[p].size(); k++)
+          byPrefix[prims[p][k] + 1].push_back({p, k});
+
+    std::vector<DWORD> passing[NumProbes];
+    std::vector<ProbeValue> after[NumProbes];
+    for(int p = 0; p < NumProbes; p++)
+    {
+      passing[p].resize(prims[p].size());
+      after[p].resize(prims[p].size());
+    }
+    for(auto it = byPrefix.begin(); it != byPrefix.end(); ++it)
+    {
+      ReplaySteps();
+      for(const std::pair<int, size_t> &pk : it->second)
+      {
+        const int p = pk.first;
+        DWORD scissorTest = 0;
+        RECT scissor = {};
+        dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissorTest);
+        dev->GetScissorRect(&scissor);
+        const RECT rect = {Probes[p][0], Probes[p][1], Probes[p][0] + 1, Probes[p][1] + 1};
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+        dev->SetScissorRect(&rect);
+        occlusion->Issue(D3DISSUE_BEGIN);
+        prefix(it->first);
+        occlusion->Issue(D3DISSUE_END);
+        DWORD samples = 0;
+        while(occlusion->GetData(&samples, sizeof(samples), D3DGETDATA_FLUSH) == S_FALSE)
+        {
+        }
+        passing[p][pk.second] = samples;
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, scissorTest);
+        dev->SetScissorRect(&scissor);
+      }
+      ProbeValue vals[NumProbes];
+      ReadProbes(vals);
+      for(const std::pair<int, size_t> &pk : it->second)
+        after[pk.first][pk.second] = vals[pk.first];
+    }
+    if(!byPrefix.empty())
+      ReplaySteps();
+
+    size_t o = 0;
+    for(int p = 0; p < NumProbes; p++)
+    {
+      float depthBefore = before[p].depth;
+      DWORD passedBefore = 0;
+      for(size_t k = 0; k < prims[p].size(); k++)
+      {
+        FragValue f;
+        f.prim = perInstance ? prims[p][k] % perInstance : prims[p][k];
+        if(!discarded[p][k])
+        {
+          memcpy(f.out, outCols[o].v, sizeof(f.out));
+          f.outDepth = outDepths[o];
+          o++;
+        }
+
+        if(discarded[p][k])
+          f.result = FragValue::Discarded;
+
+        if(prims[p].size() > 1)
+        {
+          f.rgba = after[p][k].rgba;
+          f.depth = after[p][k].depth;
+          f.stencil = after[p][k].stencil;
+          // one more passes than with the fragment before, or it failed: the depth test first
+          if(!discarded[p][k] && passing[p][k] <= passedBefore)
+          {
+            if(zenable && hasDepth && !Compare(zfunc, f.outDepth, depthBefore))
+              f.result = FragValue::DepthFailed;
+            else if(stencil && hasDepth)
+              f.result = FragValue::StencilFailed;
+            else
+              f.result = FragValue::DepthFailed;
+          }
+          passedBefore = passing[p][k];
+          depthBefore = f.depth;
+        }
+        else if(!discarded[p][k])
+        {
+          // one fragment: the draw's own failure, and the pixel after the draw (filled in after)
+          const DWORD *stages = out[p].stages;
+          if(stages[Stage_Depth] == 0)
+            f.result = FragValue::DepthFailed;
+          else if(stages[Stage_Stencil] == 0)
+            f.result = FragValue::StencilFailed;
+        }
+        out[p].frags.push_back(f);
+      }
+    }
+  }
+
   // An event of the batch. Natively, when recording, the probes' values after it, and for draws
-  // what they rasterise at each probe with each stage on.
-  void Event(const char *kind, const std::function<void()> &issue)
+  // what they rasterise at each probe with each stage on, and their fragments there.
+  void Event(const char *kind, const std::function<void()> &issue,
+             const std::function<void(UINT)> &prefix = NULL, UINT total = 0, UINT perInstance = 0)
   {
     const bool draw = !strcmp(kind, "draw");
 
@@ -573,9 +955,11 @@ float4 main() : COLOR0
         Stages(issue, cur.vsModel, p, rec.probes[p].stages);
         rec.probes[p].covered = rec.probes[p].stages[0] > 0 ? 1 : 0;
       }
+      if(!curBatch->msaa)
+        Fragments(prefix, total, perInstance, records.back().probes, rec.probes);
     }
 
-    issue();
+    Do(issue);
 
     if(!recording)
       return;
@@ -592,8 +976,24 @@ float4 main() : COLOR0
     {
       rec.probes[p].covered = tested[p].covered;
       memcpy(rec.probes[p].stages, tested[p].stages, sizeof(tested[p].stages));
+      rec.probes[p].frags = tested[p].frags;
+      // a draw's one fragment is the draw
+      if(rec.probes[p].frags.size() == 1)
+      {
+        rec.probes[p].frags[0].rgba = rec.probes[p].rgba;
+        rec.probes[p].frags[0].depth = rec.probes[p].depth;
+        rec.probes[p].frags[0].stencil = rec.probes[p].stencil;
+      }
     }
     records.push_back(rec);
+  }
+
+  // A draw: prefix(n) draws its first n primitives, as the GPU orders them, of total, with
+  // perInstance in each instance when it's instanced.
+  void Draw(const std::function<void(UINT)> &prefix, UINT total, UINT perInstance = 0)
+  {
+    Event(
+        "draw", [prefix, total]() { prefix(total); }, prefix, total, perInstance);
   }
 
   void WriteReference()
@@ -606,27 +1006,37 @@ float4 main() : COLOR0
       TEST_ERROR("Couldn't write %s", path.c_str());
       return;
     }
+    auto bits = [](float v) {
+      uint32_t ret;
+      memcpy(&ret, &v, sizeof(ret));
+      return ret;
+    };
     // E: batch, marker, kind, whether the draw uses depth or stencil. P: probe x, y, covered,
     // colour as RRGGBBAA, depth as float bits, stencil, and for draws the samples with each stage
-    // on, separated by commas ("-" for the rest). Batch starts have kind "start".
+    // on, separated by commas ("-" for the rest). F, after a draw's P: a fragment there, its
+    // primitive, result (passed, discarded, depth, stencil), shader output colour and depth as
+    // float bits, then the pixel after it as in P. Batch starts have kind "start".
+    const char *results[] = {"passed", "discarded", "depth", "stencil"};
     for(const Record &r : records)
     {
       fprintf(f, "E\t%s\t%s\t%s\t%d\n", r.batch.c_str(), r.marker.c_str(), r.kind.c_str(),
               r.depthUsed ? 1 : 0);
       for(int p = 0; p < NumProbes; p++)
       {
-        uint32_t depthBits;
-        memcpy(&depthBits, &r.probes[p].depth, sizeof(depthBits));
+        const ProbeValue &v = r.probes[p];
         std::string stages = "-";
-        if(r.probes[p].covered >= 0)
+        if(v.covered >= 0)
         {
           stages.clear();
           for(int s = 0; s < NumStages; s++)
-            stages += (s ? "," : "") + std::to_string(r.probes[p].stages[s]);
+            stages += (s ? "," : "") + std::to_string(v.stages[s]);
         }
-        fprintf(f, "P\t%d\t%d\t%d\t%08x\t%08x\t%d\t%s\n", Probes[p][0], Probes[p][1],
-                r.probes[p].covered, r.probes[p].rgba, depthBits, r.probes[p].stencil,
-                stages.c_str());
+        fprintf(f, "P\t%d\t%d\t%d\t%08x\t%08x\t%d\t%s\n", Probes[p][0], Probes[p][1], v.covered,
+                v.rgba, bits(v.depth), v.stencil, stages.c_str());
+        for(const FragValue &fr : v.frags)
+          fprintf(f, "F\t%u\t%s\t%08x,%08x,%08x,%08x\t%08x\t%08x\t%08x\t%d\n", fr.prim,
+                  results[fr.result], bits(fr.out[0]), bits(fr.out[1]), bits(fr.out[2]),
+                  bits(fr.out[3]), bits(fr.outDepth), fr.rgba, bits(fr.depth), fr.stencil);
       }
     }
     fclose(f);
@@ -655,17 +1065,41 @@ float4 main() : COLOR0
     verts.push_back({Vec3f(-0.05f, 0.75f, 0.4f), Vec4f(0.3f, 0.6f, 0.9f, 1.0f), Vec2f()});
     verts.push_back({Vec3f(0.0f, 0.83f, 0.4f), Vec4f(0.3f, 0.6f, 0.9f, 1.0f), Vec2f()});
     verts.push_back({Vec3f(0.05f, 0.75f, 0.4f), Vec4f(0.3f, 0.6f, 0.9f, 1.0f), Vec2f()});
+
+    // positions in clip space for the viewport below, from pixels
+    auto clip = [&](float px, float py) {
+      return Vec3f((px - 10.0f) / (screenWidth - 20) * 2.0f - 1.0f,
+                   1.0f - (py - 10.0f) / (screenHeight - 20) * 2.0f, 0.5f);
+    };
+
+    // a 12x12 square at (l, t) as two clockwise triangles: (tl, tr, bl), (tr, br, bl)
+    auto square = [&](float l, float t, Vec4f col) {
+      const float r = l + 12.0f, b = t + 12.0f;
+      return std::vector<DefaultA2V>{
+          {clip(l, t), col, Vec2f()}, {clip(r, t), col, Vec2f()}, {clip(l, b), col, Vec2f()},
+          {clip(r, t), col, Vec2f()}, {clip(r, b), col, Vec2f()}, {clip(l, b), col, Vec2f()},
+      };
+    };
+
+    // the instanced fragment tests' square, in the vertex buffer: 4 instances at (302, 22), and 300
+    // at (240, 46)
+    const UINT instancedFirst = (UINT)verts.size();
+    for(const DefaultA2V &v : square(302.0f, 22.0f, Vec4f()))
+      verts.push_back(v);
+    const UINT manyFirst = (UINT)verts.size();
+    for(const DefaultA2V &v : square(240.0f, 46.0f, Vec4f()))
+      verts.push_back(v);
+
     IDirect3DVertexBuffer9Ptr vb = MakeVB(verts.data(), UINT(sizeof(DefaultA2V) * verts.size()));
 
     IDirect3DIndexBuffer9Ptr ib;
-    CHECK_HR(dev->CreateIndexBuffer(sizeof(uint16_t) * 3, 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib,
+    CHECK_HR(dev->CreateIndexBuffer(sizeof(uint16_t) * 6, 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib,
                                     NULL));
     {
       uint16_t *idx = NULL;
       CHECK_HR(ib->Lock(0, 0, (void **)&idx, 0));
-      idx[0] = 0;
-      idx[1] = 1;
-      idx[2] = 2;
+      for(uint16_t i = 0; i < 6; i++)
+        idx[i] = i;
       ib->Unlock();
     }
 
@@ -688,6 +1122,17 @@ float4 main() : COLOR0
       CHECK_HR(dev->CreateVertexDeclaration(elems, &instanceDecl));
     }
 
+    // the instanced fragment tests' colours, half transparent, which the shader reads
+    float layerColours[300][4];
+    for(int i = 0; i < 300; i++)
+    {
+      layerColours[i][0] = float(i % 7) / 6.0f;
+      layerColours[i][1] = float(i % 5) / 4.0f;
+      layerColours[i][2] = float(i % 3) / 2.0f;
+      layerColours[i][3] = 0.5f;
+    }
+    IDirect3DVertexBuffer9Ptr layerVB = MakeVB(layerColours, sizeof(layerColours));
+
     IDirect3DVertexShader9Ptr vs = CreateVS(Compile(common + vertex, "main", "vs_3_0"));
     IDirect3DPixelShader9Ptr ps = CreatePS(Compile(common + pixel, "main", "ps_3_0"));
     IDirect3DVertexShader9Ptr vs2 = CreateVS(Compile(vertex2, "main", "vs_2_0"));
@@ -695,6 +1140,7 @@ float4 main() : COLOR0
     IDirect3DPixelShader9Ptr plainPS = CreatePS(Compile(plainPixel, "main", "ps_3_0"));
     IDirect3DVertexShader9Ptr killVS = CreateVS(Compile(killVertex, "main", "vs_2_0"));
     IDirect3DPixelShader9Ptr killPS20 = CreatePS(Compile(killPixel20, "main", "ps_2_0"));
+    IDirect3DVertexShader9Ptr instVS = CreateVS(Compile(instVertex, "main", "vs_3_0"));
     IDirect3DPixelShader9Ptr killPS11;
     {
       // the compiler doesn't make ps_1_x any more
@@ -742,6 +1188,13 @@ float4 main() : COLOR0
                                        D3DMULTISAMPLE_NONE, 0, FALSE, &stencilRT, NULL));
       CHECK_HR(dev->CreateOffscreenPlainSurface(screenWidth, screenHeight, D3DFMT_A8R8G8B8,
                                                 D3DPOOL_SYSTEMMEM, &stencilSys, NULL));
+      CHECK_HR(dev->CreateRenderTarget(screenWidth, screenHeight, D3DFMT_A32B32G32R32F,
+                                       D3DMULTISAMPLE_NONE, 0, FALSE, &outRT, NULL));
+      CHECK_HR(dev->CreateOffscreenPlainSurface(screenWidth, screenHeight, D3DFMT_A32B32G32R32F,
+                                                D3DPOOL_SYSTEMMEM, &outSys, NULL));
+      CHECK_HR(dev->CreateTexture(screenWidth, screenHeight, 1, D3DUSAGE_DEPTHSTENCIL, INTZ,
+                                  D3DPOOL_DEFAULT, &outDepthTex, NULL));
+      CHECK_HR(outDepthTex->GetSurfaceLevel(0, &outDepth));
     }
 
     // the sources of the copies: yellow for StretchRect, magenta for UpdateSurface
@@ -802,15 +1255,11 @@ float4 main() : COLOR0
     }
 
     // The failure tests' draws: per column, a square that fails at y 262 to 274 and one that
-    // passes at y 276 to 288, in clip space for the viewport below. Clockwise, so front facing,
-    // or the failing one counter-clockwise.
+    // passes at y 276 to 288. Clockwise, so front facing, or the failing one counter-clockwise.
     auto testSquares = [&](int column, Vec4f failCol, Vec4f passCol, bool failCCW) {
       std::vector<DefaultA2V> ret;
-      const float l = 20.0f + 20.0f * column, r = l + 12.0f;
-      auto clip = [&](float px, float py) {
-        return Vec3f((px - 10.0f) / (screenWidth - 20) * 2.0f - 1.0f,
-                     1.0f - (py - 10.0f) / (screenHeight - 20) * 2.0f, 0.5f);
-      };
+      const float l = 20.0f + 20.0f * column;
+      const float r = l + 12.0f;
       for(int sq = 0; sq < 2; sq++)
       {
         const float t = sq == 0 ? 262.0f : 276.0f, b = t + 12.0f;
@@ -840,21 +1289,62 @@ float4 main() : COLOR0
     const std::vector<DefaultA2V> mask0Squares = testSquares(6, orange, orange, false);
     const std::vector<DefaultA2V> mask5Squares = testSquares(7, orange, orange, false);
 
-    // the fixed function alpha test, pre-transformed, in column 0
-    FFVertex ffAlpha[12];
-    for(int sq = 0; sq < 2; sq++)
+    // the fixed function alpha test, pre-transformed: squares at (l, t) with these alphas
+    auto ffSquares = [&](float l, std::vector<std::pair<float, D3DCOLOR>> tops) {
+      std::vector<FFVertex> ret;
+      for(const std::pair<float, D3DCOLOR> &sq : tops)
+      {
+        const float r = l + 12.0f, t = sq.first, b = t + 12.0f;
+        const FFVertex tl = {l, t, 0.5f, 1.0f, sq.second}, tr = {r, t, 0.5f, 1.0f, sq.second},
+                       bl = {l, b, 0.5f, 1.0f, sq.second}, br = {r, b, 0.5f, 1.0f, sq.second};
+        ret.insert(ret.end(), {tl, tr, bl, tr, br, bl});
+      }
+      return ret;
+    };
+    // in column 0
+    const std::vector<FFVertex> ffAlpha =
+        ffSquares(20.0f, {
+                             {262.0f, D3DCOLOR_ARGB(0x40, 250, 200, 40)},
+                             {276.0f, D3DCOLOR_ARGB(0xC0, 250, 200, 40)},
+                         });
+
+    // The fragment tests, all stacked at one place each
+    auto layers = [&](float l, std::vector<Vec4f> cols) {
+      std::vector<DefaultA2V> ret;
+      for(const Vec4f &c : cols)
+      {
+        std::vector<DefaultA2V> s = square(l, 22.0f, c);
+        ret.insert(ret.end(), s.begin(), s.end());
+      }
+      return ret;
+    };
+    const Vec4f halfRed(1.0f, 0.0f, 0.0f, 0.5f), halfGreen(0.0f, 1.0f, 0.0f, 0.5f),
+        halfBlue(0.0f, 0.0f, 1.0f, 0.5f);
+    const std::vector<DefaultA2V> blendLayers = layers(222.0f, {halfRed, halfGreen, halfBlue});
+    const std::vector<DefaultA2V> stencilLayers =
+        layers(238.0f, {Vec4f(1, 0, 0, 1), Vec4f(0, 1, 0, 1), Vec4f(0, 0, 1, 1)});
+    // texkill where alpha is below 0.5
+    const std::vector<DefaultA2V> discardLayers =
+        layers(254.0f, {Vec4f(1, 0, 0, 0.75f), Vec4f(0, 1, 0, 0.25f), Vec4f(0, 0, 1, 0.75f),
+                        Vec4f(1, 1, 0, 0.25f)});
+    const std::vector<FFVertex> alphaLayers =
+        ffSquares(270.0f, {
+                              {22.0f, D3DCOLOR_ARGB(0xC0, 250, 40, 40)},
+                              {22.0f, D3DCOLOR_ARGB(0x40, 40, 250, 40)},
+                              {22.0f, D3DCOLOR_ARGB(0xC0, 40, 40, 250)},
+                          });
+    // A strip folded back over itself at (286, 22): triangle 0 (tl, tr, bl) and 1 (tr, bl, br,
+    // wound as (bl, tr, br)) make the square; 2 (bl, br, tl) faces away; 3 (br, tl, bl, wound as
+    // (tl, br, bl)) faces forwards again, over the bottom left half. So at (2, 8) into it,
+    // triangles 0 and 3 are drawn, and 3 is an odd one of the strip.
+    std::vector<DefaultA2V> foldedStrip;
     {
-      const float l = 20.0f, r = 32.0f, t = sq == 0 ? 262.0f : 276.0f, b = t + 12.0f;
-      const D3DCOLOR col = D3DCOLOR_ARGB(sq == 0 ? 0x40 : 0xC0, 250, 200, 40);
-      const FFVertex tl = {l, t, 0.5f, 1.0f, col}, tr = {r, t, 0.5f, 1.0f, col},
-                     bl = {l, b, 0.5f, 1.0f, col}, br = {r, b, 0.5f, 1.0f, col};
-      FFVertex *v = ffAlpha + sq * 6;
-      v[0] = tl;
-      v[1] = tr;
-      v[2] = bl;
-      v[3] = tr;
-      v[4] = br;
-      v[5] = bl;
+      const float l = 286.0f, t = 22.0f, r = l + 12.0f, b = t + 12.0f;
+      const Vec4f red(0.9f, 0.2f, 0.2f, 1.0f), blue(0.2f, 0.2f, 0.9f, 1.0f);
+      foldedStrip = {
+          {clip(l, t), red, Vec2f()}, {clip(r, t), red, Vec2f()},  {clip(l, b), red, Vec2f()},
+          {clip(r, b), red, Vec2f()}, {clip(l, t), blue, Vec2f()}, {clip(l, b), blue, Vec2f()},
+      };
     }
 
     // -y + d >= 0 keeps clip space y <= d, the pixels below y = 275, so it clips column 5's top
@@ -954,15 +1444,68 @@ float4 main() : COLOR0
     State mask5State = testState;
     mask5State.sampleMask = 0x5;
 
-    auto drawUP = [&](const std::vector<DefaultA2V> &v) {
-      dev->SetVertexDeclaration(defaultDecl);
-      dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, UINT(v.size() / 3), v.data(), sizeof(DefaultA2V));
-    };
+    // the fragment tests
+    State blendState = testState;
+    blendState.blend = TRUE;
 
-    auto drawList = [&](const PixelHistory::draw &d) {
-      dev->SetVertexDeclaration(defaultDecl);
-      dev->SetStreamSource(0, vb, 0, sizeof(DefaultA2V));
-      dev->DrawPrimitive(D3DPT_TRIANGLELIST, d.first, d.count / 3);
+    // stencil EQUAL 1, incrementing whether it passes or fails: the first layer fails (0), the
+    // second passes (1), the third fails (2)
+    State stencilLayerState = testState;
+    stencilLayerState.stencil = TRUE;
+    stencilLayerState.stencilFunc = D3DCMP_EQUAL;
+    stencilLayerState.ref = 1;
+    stencilLayerState.stencilFailOp = D3DSTENCILOP_INCRSAT;
+    stencilLayerState.stencilPassOp = D3DSTENCILOP_INCRSAT;
+
+    State instanceState = blendState;
+    instanceState.vs = instVS;
+
+    // the first n primitives of draws
+    auto upPrefix = [&](const std::vector<DefaultA2V> &v) {
+      return [&v, this](UINT n) {
+        dev->SetVertexDeclaration(defaultDecl);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, n, v.data(), sizeof(DefaultA2V));
+      };
+    };
+    auto ffPrefix = [&](const std::vector<FFVertex> &v) {
+      return [&v, this](UINT n) {
+        dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, n, v.data(), sizeof(FFVertex));
+      };
+    };
+    auto listPrefix = [&](const PixelHistory::draw &d) {
+      return [&d, &vb, this](UINT n) {
+        dev->SetVertexDeclaration(defaultDecl);
+        dev->SetStreamSource(0, vb, 0, sizeof(DefaultA2V));
+        dev->DrawPrimitive(D3DPT_TRIANGLELIST, d.first, n);
+      };
+    };
+    // instances of a square with instance data in stream 1: whole instances, then the first prims
+    // of the next one alone with stream 1 moved on to it, as the GPU orders them
+    auto instancedPrefix = [&](UINT first, IDirect3DVertexBuffer9Ptr &instData, UINT primsPerInst) {
+      return [first, &instData, primsPerInst, &vb, &ib, &instanceDecl, this](UINT n) {
+        dev->SetVertexDeclaration(instanceDecl);
+        dev->SetStreamSource(0, vb, 0, sizeof(DefaultA2V));
+        dev->SetIndices(ib);
+        const UINT whole = n / primsPerInst, rest = n % primsPerInst;
+        if(whole > 0)
+        {
+          dev->SetStreamSource(1, instData, 0, sizeof(float) * 4);
+          dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | whole);
+          dev->SetStreamSourceFreq(1, UINT(D3DSTREAMSOURCE_INSTANCEDATA | 1));
+          dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, first, 0, 3 * primsPerInst, 0, primsPerInst);
+        }
+        if(rest > 0)
+        {
+          dev->SetStreamSource(1, instData, whole * sizeof(float) * 4, sizeof(float) * 4);
+          dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | 1);
+          dev->SetStreamSourceFreq(1, UINT(D3DSTREAMSOURCE_INSTANCEDATA | 1));
+          dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, first, 0, 3 * primsPerInst, 0, rest);
+        }
+        dev->SetStreamSourceFreq(0, 1);
+        dev->SetStreamSourceFreq(1, 1);
+        dev->SetStreamSource(1, NULL, 0, 0);
+      };
     };
 
     const D3DVIEWPORT9 viewport = {10,   10,  (DWORD)screenWidth - 20, (DWORD)screenHeight - 20,
@@ -982,17 +1525,21 @@ float4 main() : COLOR0
       for(Batch &b : batches)
       {
         curBatch = &b;
+        steps.clear();
 
         pushMarker("Batch: " + b.name);
 
-        dev->SetRenderTarget(0, b.col);
-        dev->SetDepthStencilSurface(b.depth);
-        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-        dev->SetRenderState(D3DRS_LIGHTING, FALSE);
-        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
-        dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-        dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+        Do([&]() {
+          dev->SetRenderTarget(0, b.col);
+          dev->SetDepthStencilSurface(b.depth);
+          dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+          dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+          dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+          dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+          dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+          dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+          dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+        });
 
         if(recording)
         {
@@ -1013,11 +1560,12 @@ float4 main() : COLOR0
           Event("clear",
                 [&]() { dev->Clear(0, NULL, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 1.0f, 0); });
 
-        dev->SetViewport(&viewport);
-        dev->SetScissorRect(&scissor);
-        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
-
-        dev->SetClipPlane(0, clipPlane);
+        Do([&]() {
+          dev->SetViewport(&viewport);
+          dev->SetScissorRect(&scissor);
+          dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+          dev->SetClipPlane(0, clipPlane);
+        });
 
         // the multisampled batch has only the failure tests
         if(!b.msaa)
@@ -1026,26 +1574,26 @@ float4 main() : COLOR0
           {
             Marker("Depth Write");
             SetState(depthWriteState);
-            Event("draw", [&]() { drawList(PixelHistory::DepthWrite); });
+            Draw(listPrefix(PixelHistory::DepthWrite), PixelHistory::DepthWrite.count / 3);
 
             Marker("Depth Equal Setup");
-            Event("draw", [&]() { drawList(PixelHistory::DepthEqualSetup); });
+            Draw(listPrefix(PixelHistory::DepthEqualSetup), PixelHistory::DepthEqualSetup.count / 3);
 
             Marker("Unbound Shader");
             SetState(noPsState);
-            Event("draw", [&]() { drawList(PixelHistory::UnboundPS); });
+            Draw(listPrefix(PixelHistory::UnboundPS), PixelHistory::UnboundPS.count / 3);
 
             Marker("Stencil Write");
             SetState(stencilWriteState);
-            Event("draw", [&]() { drawList(PixelHistory::StencilWrite); });
+            Draw(listPrefix(PixelHistory::StencilWrite), PixelHistory::StencilWrite.count / 3);
 
             Marker("Background");
             SetState(backgroundState);
-            Event("draw", [&]() { drawList(PixelHistory::Background); });
+            Draw(listPrefix(PixelHistory::Background), PixelHistory::Background.count / 3);
 
             Marker("Cull Front");
             SetState(cullFrontState);
-            Event("draw", [&]() { drawList(PixelHistory::CullFront); });
+            Draw(listPrefix(PixelHistory::CullFront), PixelHistory::CullFront.count / 3);
 
             // D3D9 has no depth bounds test
           }
@@ -1058,80 +1606,82 @@ float4 main() : COLOR0
               Marker("300 Draws");
               SetState(depthWriteState);
               for(int d = 0; d < 300; ++d)
-                Event("draw", [&]() { drawList(PixelHistory::Draws300); });
+                Draw(listPrefix(PixelHistory::Draws300), PixelHistory::Draws300.count / 3);
             }
             popMarker();
 
             Marker("300 Instances");
-            Event("draw", [&]() {
-              dev->SetVertexDeclaration(instanceDecl);
-              dev->SetStreamSource(0, vb, 0, sizeof(DefaultA2V));
-              dev->SetStreamSource(1, instanceVB, 0, sizeof(float) * 4);
-              dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | 300);
-              dev->SetStreamSourceFreq(1, UINT(D3DSTREAMSOURCE_INSTANCEDATA | 1));
-              dev->SetIndices(ib);
-              dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, PixelHistory::Instances300.first, 0, 3,
-                                        0, 1);
-              dev->SetStreamSourceFreq(0, 1);
-              dev->SetStreamSourceFreq(1, 1);
-              dev->SetStreamSource(1, NULL, 0, 0);
-            });
+            Draw(
+                [&](UINT n) {
+                  dev->SetVertexDeclaration(instanceDecl);
+                  dev->SetStreamSource(0, vb, 0, sizeof(DefaultA2V));
+                  dev->SetStreamSource(1, instanceVB, 0, sizeof(float) * 4);
+                  dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | n);
+                  dev->SetStreamSourceFreq(1, UINT(D3DSTREAMSOURCE_INSTANCEDATA | 1));
+                  dev->SetIndices(ib);
+                  dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, PixelHistory::Instances300.first, 0,
+                                            3, 0, 1);
+                  dev->SetStreamSourceFreq(0, 1);
+                  dev->SetStreamSourceFreq(1, 1);
+                  dev->SetStreamSource(1, NULL, 0, 0);
+                },
+                300, 1);
           }
           popMarker();
 
           Marker("Simple Test");
           SetState(basicState);
-          Event("draw", [&]() { drawList(PixelHistory::MainTest); });
+          Draw(listPrefix(PixelHistory::MainTest), PixelHistory::MainTest.count / 3);
 
           SetState(scissorState);
 
           Marker("Scissor Fail");
-          dev->SetScissorRect(&scissorFail);
-          Event("draw", [&]() { drawList(PixelHistory::ScissorFail); });
+          Do([&]() { dev->SetScissorRect(&scissorFail); });
+          Draw(listPrefix(PixelHistory::ScissorFail), PixelHistory::ScissorFail.count / 3);
 
           Marker("Scissor Pass");
-          dev->SetScissorRect(&scissorPass);
-          Event("draw", [&]() { drawList(PixelHistory::ScissorPass); });
+          Do([&]() { dev->SetScissorRect(&scissorPass); });
+          Draw(listPrefix(PixelHistory::ScissorPass), PixelHistory::ScissorPass.count / 3);
 
-          dev->SetScissorRect(&scissor);
+          Do([&]() { dev->SetScissorRect(&scissor); });
 
           Marker("Stencil Ref");
           SetState(stencilRefState);
-          Event("draw", [&]() { drawList(PixelHistory::StencilRef); });
+          Draw(listPrefix(PixelHistory::StencilRef), PixelHistory::StencilRef.count / 3);
 
           Marker("Stencil Mask");
           SetState(stencilMaskState);
-          Event("draw", [&]() { drawList(PixelHistory::StencilMask); });
+          Draw(listPrefix(PixelHistory::StencilMask), PixelHistory::StencilMask.count / 3);
 
           Marker("Depth Test");
           SetState(depthState);
-          Event("draw", [&]() { drawList(PixelHistory::DepthTest); });
+          Draw(listPrefix(PixelHistory::DepthTest), PixelHistory::DepthTest.count / 3);
 
           // D3D9 has no sample index, so this is drawn with the usual shader
           Marker("Sample Colouring");
           SetState(sampleColourState);
-          Event("draw", [&]() { drawList(PixelHistory::SampleColour); });
+          Draw(listPrefix(PixelHistory::SampleColour), PixelHistory::SampleColour.count / 3);
 
           Marker("Depth Equal Fail");
           SetState(depthEqualState);
-          Event("draw", [&]() { drawList(PixelHistory::DepthEqualFail); });
+          Draw(listPrefix(PixelHistory::DepthEqualFail), PixelHistory::DepthEqualFail.count / 3);
 
           // INTZ has D24's depth
           Marker("Depth Equal Pass");
           SetState(depthEqualState);
-          Event("draw", [&]() { drawList(PixelHistory::DepthEqualPass24); });
+          Draw(listPrefix(PixelHistory::DepthEqualPass24), PixelHistory::DepthEqualPass24.count / 3);
 
           Marker("Colour Masked");
           SetState(colourMaskState);
-          Event("draw", [&]() { drawList(PixelHistory::ColourMask); });
+          Draw(listPrefix(PixelHistory::ColourMask), PixelHistory::ColourMask.count / 3);
 
           Marker("Overflowing");
           SetState(backgroundState);
-          Event("draw", [&]() { drawList(PixelHistory::OverflowingDraw); });
+          Draw(listPrefix(PixelHistory::OverflowingDraw), PixelHistory::OverflowingDraw.count / 3);
 
           Marker("Per-Fragment discarding");
           SetState(backgroundState);
-          Event("draw", [&]() { drawList(PixelHistory::PerFragDiscard); });
+          Draw(listPrefix(PixelHistory::PerFragDiscard), PixelHistory::PerFragDiscard.count / 3);
 
           // D3D9 has no pixel shaders without output, so no "No Output Shader"
 
@@ -1143,15 +1693,19 @@ float4 main() : COLOR0
             });
 
             Marker("Clear Viewport Scissor");
-            dev->SetViewport(&ClearViewport);
-            dev->SetScissorRect(&ClearScissor);
+            Do([&]() {
+              dev->SetViewport(&ClearViewport);
+              dev->SetScissorRect(&ClearScissor);
+            });
             Event("clear", [&]() {
               dev->Clear(0, NULL,
                          D3DCLEAR_TARGET | (b.depth ? D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL : 0),
                          D3DCOLOR_ARGB(255, 25, 230, 25), 0.25f, 0x42);
             });
-            dev->SetViewport(&viewport);
-            dev->SetScissorRect(&scissor);
+            Do([&]() {
+              dev->SetViewport(&viewport);
+              dev->SetScissorRect(&scissor);
+            });
 
             Marker("ColorFill");
             Event("clear",
@@ -1172,19 +1726,23 @@ float4 main() : COLOR0
 
             Marker("Fixed Function");
             SetState(ffState);
-            Event("draw", [&]() {
-              dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
-              dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, ffQuad, sizeof(FFVertex));
-            });
+            Draw(
+                [&](UINT n) {
+                  dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+                  dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, n, ffQuad, sizeof(FFVertex));
+                },
+                2);
 
             Marker("Indexed");
             SetState(backgroundState);
-            Event("draw", [&]() {
-              dev->SetVertexDeclaration(defaultDecl);
-              dev->SetStreamSource(0, vb, 0, sizeof(DefaultA2V));
-              dev->SetIndices(ib);
-              dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, indexedFirst, 0, 3, 0, 1);
-            });
+            Draw(
+                [&](UINT n) {
+                  dev->SetVertexDeclaration(defaultDecl);
+                  dev->SetStreamSource(0, vb, 0, sizeof(DefaultA2V));
+                  dev->SetIndices(ib);
+                  dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, indexedFirst, 0, 3, 0, n);
+                },
+                1);
           }
           popMarker();
         }
@@ -1194,42 +1752,82 @@ float4 main() : COLOR0
         {
           Marker("Alpha Test FF");
           SetState(alphaFFState);
-          Event("draw", [&]() {
-            dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
-            dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 4, ffAlpha, sizeof(FFVertex));
-          });
+          Draw(ffPrefix(ffAlpha), UINT(ffAlpha.size() / 3));
 
           Marker("Alpha Test");
           SetState(alphaState);
-          Event("draw", [&]() { drawUP(alphaSquares); });
+          Draw(upPrefix(alphaSquares), UINT(alphaSquares.size() / 3));
 
           Marker("Texkill ps_1_1");
           SetState(kill11State);
-          Event("draw", [&]() { drawUP(kill11Squares); });
+          Draw(upPrefix(kill11Squares), UINT(kill11Squares.size() / 3));
 
           Marker("Texkill ps_2_0");
           SetState(kill20State);
-          Event("draw", [&]() { drawUP(kill20Squares); });
+          Draw(upPrefix(kill20Squares), UINT(kill20Squares.size() / 3));
 
           Marker("Two Sided Stencil");
           SetState(twoSidedState);
-          Event("draw", [&]() { drawUP(twoSidedSquares); });
+          Draw(upPrefix(twoSidedSquares), UINT(twoSidedSquares.size() / 3));
 
           Marker("Clip Plane");
           SetState(clipState);
-          Event("draw", [&]() { drawUP(clipSquares); });
+          Draw(upPrefix(clipSquares), UINT(clipSquares.size() / 3));
 
           Marker("Sample Mask 0");
           SetState(mask0State);
-          Event("draw", [&]() { drawUP(mask0Squares); });
+          Draw(upPrefix(mask0Squares), UINT(mask0Squares.size() / 3));
 
           Marker("Sample Mask 5");
           SetState(mask5State);
-          Event("draw", [&]() { drawUP(mask5Squares); });
+          Draw(upPrefix(mask5Squares), UINT(mask5Squares.size() / 3));
 
           SetState(testState);
         }
         popMarker();
+
+        // draws with several fragments at their probes
+        if(!b.msaa)
+        {
+          pushMarker("D3D9 Fragments");
+          {
+            Marker("Blend Layers");
+            SetState(blendState);
+            Draw(upPrefix(blendLayers), UINT(blendLayers.size() / 3));
+
+            Marker("Stencil Layers");
+            SetState(stencilLayerState);
+            Draw(upPrefix(stencilLayers), UINT(stencilLayers.size() / 3));
+
+            Marker("Discard Layers");
+            SetState(kill20State);
+            Draw(upPrefix(discardLayers), UINT(discardLayers.size() / 3));
+
+            Marker("Alpha Test Layers FF");
+            SetState(alphaFFState);
+            Draw(ffPrefix(alphaLayers), UINT(alphaLayers.size() / 3));
+
+            Marker("Folded Strip");
+            SetState(testState);
+            Draw(
+                [&](UINT n) {
+                  dev->SetVertexDeclaration(defaultDecl);
+                  dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, n, foldedStrip.data(),
+                                       sizeof(DefaultA2V));
+                },
+                4);
+
+            Marker("Instanced Layers");
+            SetState(instanceState);
+            Draw(instancedPrefix(instancedFirst, layerVB, 2), 4 * 2, 2);
+
+            Marker("Many Instances");
+            Draw(instancedPrefix(manyFirst, layerVB, 2), 300 * 2, 2);
+
+            SetState(testState);
+          }
+          popMarker();
+        }
 
         popMarker();
       }
