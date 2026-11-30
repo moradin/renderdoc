@@ -63,9 +63,13 @@ The detailed status, with how each part works and how it was tested, is in
     stencil test. Draws are listed if they rasterise anything at the pixel, clears and copies if
     they write it. A draw is split into its fragments there, each with its primitive, its shader
     output and the pixel after it, with blending, depth and stencil between a draw's own fragments
-    exact (up to 255 fragments, as on the other APIs). Not yet on multisampled targets. "Debug
-    Pixel" on a fragment debugs that fragment, from its primitive, even where it was hidden or
-    rejected; with instancing, the primitive's last instance at the pixel;
+    exact (up to 255 fragments, as on the other APIs). Every render target format, mip levels and
+    cube faces, D16, D24S8, D24X8 and INTZ depth stencils, and sRGB writes. On multisampled
+    targets the values are resolved, draws that don't use the depth stencil are split, and a
+    fragment's shader output is known where it covers the pixel centre; a chosen sample says
+    whether the sample mask left it out. "Debug Pixel" on a fragment debugs that fragment, from
+    its primitive, even where it was hidden or rejected; with instancing, the primitive's last
+    instance at the pixel;
   - GPU durations (the Event Browser's Duration column) and samples passed, in the Performance
     Counter Viewer too;
   - resource usage: the Resource Inspector's usage list and the timeline's usage markers;
@@ -87,8 +91,8 @@ Not implemented:
 - stepping through HLSL source: shaders are debugged in their assembly, since the debug
   information `/Zi` adds to shader model 2 and 3 bytecode isn't read;
 - in pixel history (step 6 of the plan, in progress): the fragments of draws to multisampled
-  targets, and some render target formats (A8, L8, L16). Draws
-  whose fragments at the pixel are all outside the depth range aren't listed, since D3D9 can't turn
+  targets that use the depth stencil, and per sample values, which D3D9 can't read. Draws whose
+  fragments at the pixel are all outside the depth range aren't listed, since D3D9 can't turn
   depth clipping off;
 - GPU counters other than duration and samples passed: D3D9 has no pipeline statistics query;
 - messages from the D3D9 debug runtime, which doesn't run on Windows 8 and later. Only the calls
@@ -197,7 +201,9 @@ Not tested yet:
   instead: every TRUE D3D9 boolean constant showed as "VS float constants (c#)". Upstream has
   this too, for integer or boolean constant buffer values such as (1, 0, ...).
 - **Pixel history window** (`PixelHistoryView.cpp`, every API): a modification's `viewClipped`
-  is shown, as "View clipped". No API set it before; D3D9 sets it for user clip planes.
+  is shown, as "View clipped". No API set it before; D3D9 sets it for user clip planes. A8
+  textures' values are shown as their alpha ("A:"), with grey swatches, as the texture viewer
+  shows them: the window showed the red channel, always 0, on every API.
 - **Core**: `InitialiseReplay` waits for the GPU enumeration thread it started on a previous call.
   Before this fix, calling it twice in one process (as Python scripts inside qrenderdoc do) could
   run two enumerations at once and crash while a capture loaded. Upstream has this bug too.

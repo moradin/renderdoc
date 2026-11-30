@@ -1132,6 +1132,11 @@ bool WrappedD3DDevice9::Serialise_ColorFill(SerialiserType &ser, IDirect3DSurfac
       ActionDescription action;
       action.flags = ActionFlags::Clear | ActionFlags::ClearColor;
       action.copyDestination = ContentsTextureID(pSurface);
+      // the level or face it fills, as the copies record theirs (AddCopyAction): pixel history
+      // lists it only for that subresource
+      WrappedD3D9Object *dst = GetWrappedObject(pSurface);
+      if(dst && dst->GetContainer() && dst->GetContainer()->GetResourceType() != Resource_SwapChain)
+        action.copyDestinationSubresource = Subresource(dst->GetChildLevel(), dst->GetChildFace());
       AddUsage(action.copyDestination, ResourceUsage::Clear);
       AddAction(action);
     }

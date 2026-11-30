@@ -540,6 +540,10 @@ private:
     if(m_IsDepth)
       r = g = b = qBound(0.0f, (val.depth - m_Display.rangeMin) / rangesize, 1.0f);
 
+    // an alpha only format's one channel is alpha, shown grey as the texture viewer shows it
+    if(m_Tex->format.type == ResourceFormatType::A8)
+      r = g = b = qBound(0.0f, (val.col.floatValue[3] - m_Display.rangeMin) / rangesize, 1.0f);
+
     // Round to nearest value in [0,255]
     return QBrush(QColor::fromRgb((int)(255.0f * r + 0.5f), (int)(255.0f * g + 0.5f),
                                   (int)(255.0f * b + 0.5f)));
@@ -556,7 +560,12 @@ private:
 
     static const QString colourLetterPrefix[] = {lit("R: "), lit("G: "), lit("B: "), lit("A: ")};
 
-    if(!m_IsDepth)
+    // an alpha only format's one channel is alpha, as the texture viewer shows it
+    if(!m_IsDepth && m_Tex->format.type == ResourceFormatType::A8)
+    {
+      s += colourLetterPrefix[3] + Formatter::Format(val.col.floatValue[3]) + lit("\n");
+    }
+    else if(!m_IsDepth)
     {
       if(m_IsUint)
       {

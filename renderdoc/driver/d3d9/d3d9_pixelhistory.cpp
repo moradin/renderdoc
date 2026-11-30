@@ -66,14 +66,21 @@
 //   - a fragment that wasn't discarded and didn't pass failed the depth test if its depth doesn't
 //     pass the draw's ZFUNC against the stored depth before it, and otherwise the stencil test.
 //   Up to 255 fragments are listed, as on the other APIs: past that the last one stands for the
-//   rest. A draw with one fragment keeps the draw's own failure and values. Multisampled targets,
-//   depth stencils that can't be written back exactly and patches aren't split yet.
+//   rest. A draw with one fragment keeps the draw's own failure and values. On multisampled
+//   targets (6.6) the pixel is kept and put back with a 1x1 multisampled copy, which keeps each
+//   sample, and the counts are of samples. The depth stencil's samples can't be put back, so only
+//   draws that don't use it are split there, and a fragment's shader output is read single
+//   sampled, at the pixel centre where the GPU runs the shader: unknown for a fragment that
+//   doesn't cover the centre, or under a sample mask. Depth stencils that can't be written back
+//   exactly and patches aren't split.
 // * Clears and copies are decided on the CPU: Clear writes inside the viewport, the scissor rect
 //   when the scissor test is on, and its rects; ColorFill, StretchRect and UpdateSurface only in
 //   their destination rectangle (D3D9WriteRegion, kept at load). UpdateTexture and
 //   GenerateMipSubLevels are listed for any pixel of the subresources they write.
 // * Values: a colour target's pixel is copied into a 1x1 render target of its format with
-//   StretchRect, which resolves multisampled targets, and read back. A depth stencil's pixel is
+//   StretchRect, which resolves multisampled targets, and read back, into a system memory texture
+//   for A8, L8 and L16, which have no system memory surfaces. A chosen sample (sub.sample) only
+//   decides whether the sample mask removed a draw there, as D3D11 decides. A depth stencil's pixel is
 //   read with the depth and stencil tests (ReadDepthStencilPixel, d3d9_depth.cpp). A colour
 //   target's modifications have the bound depth stencil's values too, for draws.
 // * As on D3D11, clears are modifications of their own, the copies and GenerateMipSubLevels are
@@ -125,7 +132,9 @@ HRESULT CreateOnePixel(IDirect3DDevice9 *dev, D3DFORMAT fmt, IDirect3DSurface9 *
 }
 
 // Reads single pixels of render targets of one format, through a 1x1 render target and a 1x1
-// system memory surface of that format. Also keeps one pixel to write back.
+// system memory surface of that format, or a 1x1 system memory texture's for the formats that
+// have no system memory surfaces (A8, L8, L16, measured in 6.6). Also keeps one pixel to write
+// back, multisampled for multisampled targets so that each sample is kept (6.6).
 struct PixelReader
 {
   IDirect3DSurface9 *one = NULL;
@@ -133,17 +142,32 @@ struct PixelReader
   IDirect3DSurface9 *saved = NULL;
   IDirect3DTexture9 *savedTex = NULL;
   IDirect3DSurface9 *sysmem = NULL;
+  IDirect3DTexture9 *sysmemTex = NULL;
   D3DFORMAT format = D3DFMT_UNKNOWN;
   rdcstr error;
 
-  bool Init(IDirect3DDevice9 *dev, D3DFORMAT fmt)
+  bool Init(IDirect3DDevice9 *dev, D3DFORMAT fmt, D3DMULTISAMPLE_TYPE msType = D3DMULTISAMPLE_NONE,
+            DWORD msQuality = 0)
   {
     format = fmt;
     HRESULT hr = CreateOnePixel(dev, fmt, &one, &oneTex);
     if(SUCCEEDED(hr))
-      hr = CreateOnePixel(dev, fmt, &saved, &savedTex);
+    {
+      if(msType != D3DMULTISAMPLE_NONE)
+        hr = dev->CreateRenderTarget(1, 1, fmt, msType, msQuality, FALSE, &saved, NULL);
+      else
+        hr = CreateOnePixel(dev, fmt, &saved, &savedTex);
+    }
     if(SUCCEEDED(hr))
+    {
       hr = dev->CreateOffscreenPlainSurface(1, 1, fmt, D3DPOOL_SYSTEMMEM, &sysmem, NULL);
+      if(FAILED(hr))
+      {
+        hr = dev->CreateTexture(1, 1, 1, 0, fmt, D3DPOOL_SYSTEMMEM, &sysmemTex, NULL);
+        if(SUCCEEDED(hr))
+          hr = sysmemTex->GetSurfaceLevel(0, &sysmem);
+      }
+    }
     if(FAILED(hr))
     {
       error = StringFormat::Fmt("%s pixels can't be read back: %s", ToStr(fmt).c_str(),
@@ -199,6 +223,7 @@ struct PixelReader
     SAFE_RELEASE(saved);
     SAFE_RELEASE(savedTex);
     SAFE_RELEASE(sysmem);
+    SAFE_RELEASE(sysmemTex);
   }
 };
 
@@ -338,11 +363,19 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
     return history;
   }
 
+  // A multisampled target's values are resolved. A sample chosen in sub only decides whether the
+  // sample mask removed a draw there, as on D3D11: D3D9 can't read samples alone.
+  const bool multisampled = targetDesc.MultiSampleType > D3DMULTISAMPLE_NONMASKABLE;
+  const uint32_t chosenSample =
+      multisampled && sub.sample < uint32_t(targetDesc.MultiSampleType) ? sub.sample : ~0U;
+  const DWORD allSamples = multisampled ? (1U << uint32_t(targetDesc.MultiSampleType)) - 1 : ~0U;
+
   PixelReader reader;
   bool canReadColour = false;
   if(!targetIsDepth)
   {
-    canReadColour = reader.Init(dev, targetDesc.Format);
+    canReadColour = reader.Init(dev, targetDesc.Format, targetDesc.MultiSampleType,
+                                targetDesc.MultiSampleQuality);
     if(!canReadColour)
       RDCWARN("Pixel history: %s", reader.error.c_str());
   }
@@ -502,7 +535,10 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
         fails.viewClipped = true;
       else if(st.scissorTest && !Contains(st.scissor, x, y))
         fails.scissorClipped = true;
-      else if(st.sampleMask != ~0U && samplesWith(Stage_SampleMask, ~0U) == 0)
+      // a chosen sample is masked if the mask leaves it out, as D3D11 decides
+      else if(chosenSample != ~0U && (st.sampleMask & (1U << chosenSample)) == 0)
+        fails.sampleMasked = true;
+      else if(chosenSample == ~0U && st.sampleMask != ~0U && samplesWith(Stage_SampleMask, ~0U) == 0)
         fails.sampleMasked = true;
       else if(st.CanDiscard() && samplesWith(Stage_Shader, ~0U) == 0)
         fails.shaderDiscarded = true;
@@ -608,12 +644,22 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
   // The output of the fragment the first prims primitives end with, drawn with the draw's own
   // state but blending off, colour writes on and the depth test ALWAYS writing depth, into the
   // float target at the target's index. fragRaw gets its depth as the depth stencil stores it.
+  // On a multisampled target the float target is single sampled, so it's the output at the pixel
+  // centre, where the GPU runs the shader without a sample mask (6.6): a fragment that doesn't
+  // cover the centre has none there, and its output is unknown (invalid), as it is when a sample
+  // mask moves the shader to a sample. ds is NULL then.
   auto shaderOutput = [&](uint32_t prims, IDirect3DSurface9 *ds, ModificationValue &out,
                           uint32_t &fragRaw) {
     RDCEraseEl(out.col);
     out.depth = -1.0f;
     out.stencil = -1;
     fragRaw = 0;
+
+    if(multisampled && (st.sampleMask & allSamples) != allSamples)
+    {
+      out.SetInvalid();
+      return;
+    }
 
     m_pDevice->RestoreReplayDrawState(savedState);
 
@@ -652,7 +698,34 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
     dev->SetScissorRect(&pixel);
 
-    drawPart(prims);
+    if(multisampled)
+    {
+      // the single sampled float target can't go with the multisampled depth stencil
+      dev->SetDepthStencilSurface(NULL);
+
+      // whether the last primitive covers the pixel centre: the count grows with it
+      DWORD centre[2] = {};
+      for(uint32_t i = 0; i < 2; i++)
+      {
+        const uint32_t n = prims - 1 + i;
+        if(n == 0)
+          continue;
+        occlusion->Issue(D3DISSUE_BEGIN);
+        drawPart(n);
+        occlusion->Issue(D3DISSUE_END);
+        if(!WaitForQuery(occlusion, &centre[i], sizeof(centre[i])))
+          queryFailed = true;
+      }
+      if(queryFailed || centre[1] <= centre[0])
+      {
+        out.SetInvalid();
+        return;
+      }
+    }
+    else
+    {
+      drawPart(prims);
+    }
 
     if(colour)
     {
@@ -689,10 +762,25 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
 
     // removed before the shader, or not splittable
     if(drawMod.backfaceCulled || drawMod.viewClipped || drawMod.scissorClipped ||
-       drawMod.sampleMasked || targetDesc.MultiSampleType != D3DMULTISAMPLE_NONE ||
-       (!targetIsDepth && !canReadColour))
+       drawMod.sampleMasked || (!targetIsDepth && !canReadColour))
       return false;
-    if(ds)
+
+    // On a multisampled target the depth stencil's samples can't be put back, so only draws that
+    // don't use it are split. Its values are still read for each fragment, but it isn't written
+    // back, and the shader outputs have no depth. dsWrite is the one written back.
+    IDirect3DSurface9 *dsWrite = ds;
+    if(multisampled)
+    {
+      if(targetIsDepth)
+        return false;
+      DWORD zenable = D3DZB_FALSE, stencil = FALSE;
+      dev->GetRenderState(D3DRS_ZENABLE, &zenable);
+      dev->GetRenderState(D3DRS_STENCILENABLE, &stencil);
+      if(ds && (zenable != D3DZB_FALSE || stencil))
+        return false;
+      dsWrite = NULL;
+    }
+    if(dsWrite)
     {
       D3DSURFACE_DESC dsDesc = {};
       ds->GetDesc(&dsDesc);
@@ -798,7 +886,7 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
         }
 
         // the target after it, from the pixel as it was before the draw
-        ok = restorePixel(pre, ds);
+        ok = restorePixel(pre, dsWrite);
         m_pDevice->RestoreReplayDrawState(savedState);
         dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
         dev->SetScissorRect(&pixel);
@@ -824,7 +912,7 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
       }
       else
       {
-        shaderOutput(upTo, ds, frag.shaderOut, fragRaw);
+        shaderOutput(upTo, dsWrite, frag.shaderOut, fragRaw);
       }
 
       if(!single)
@@ -853,7 +941,7 @@ rdcarray<PixelModification> D3D9Replay::PixelHistory(rdcarray<EventUsage> events
 
     // the event itself is replayed from the pixel as it was
     if(!prims.empty())
-      ok = restorePixel(pre, ds) && ok;
+      ok = restorePixel(pre, dsWrite) && ok;
 
     endDraw();
 

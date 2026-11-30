@@ -1,0 +1,57 @@
+adapter NVIDIA GeForce RTX 4070 Ti, driver 32.0.16.2124
+
+== A: render target formats ==
+  format         rt-surface rt-texture blending 4x-ms(surface) sysmem-surface sysmem-texture
+  A8R8G8B8       yes        yes        yes      yes            yes            yes
+  X8R8G8B8       yes        yes        yes      yes            yes            yes
+  R5G6B5         yes        yes        yes      yes            yes            yes
+  X1R5G5B5       yes        yes        yes      no             yes            yes
+  A2R10G10B10    yes        yes        yes      yes            yes            yes
+  A2B10G10R10    yes        yes        yes      yes            yes            yes
+  A16B16G16R16   yes        yes        yes      yes            yes            yes
+  G16R16         yes        yes        yes      yes            yes            yes
+  R16F           yes        yes        yes      yes            yes            yes
+  G16R16F        yes        yes        yes      yes            yes            yes
+  A16B16G16R16F  yes        yes        yes      yes            yes            yes
+  R32F           yes        yes        yes      yes            yes            yes
+  G32R32F        yes        yes        yes      yes            yes            yes
+  A32B32G32R32F  yes        yes        yes      yes            yes            yes
+  A8             yes        yes        yes      no             no             yes
+  L8             yes        yes        yes      yes            no             yes
+  L16            yes        yes        yes      yes            no             yes
+
+== B: A8, L8, L16 through system memory textures, and sampled ==
+  A8     UpdateTexture 00000000; GetRenderTargetData into a system memory texture 00000000, 0 of 256 differ; 1x1 StretchRect 00000000 then GetRenderTargetData 00000000, 0 of 16 differ; sampled, 0 of 256 differ from v / 255 (value 1 samples as 0 0 0 0.00392157)
+  L8     UpdateTexture 00000000; GetRenderTargetData into a system memory texture 00000000, 0 of 256 differ; 1x1 StretchRect 00000000 then GetRenderTargetData 00000000, 0 of 16 differ; sampled, 0 of 256 differ from v / 255 (value 1 samples as 0.00392157 0.00392157 0.00392157 1)
+  L16    UpdateTexture 00000000; GetRenderTargetData into a system memory texture 00000000, 0 of 256 differ; 1x1 StretchRect 00000000 then GetRenderTargetData 00000000, 0 of 16 differ; sampled, 0 of 256 differ from v / 65535 (value 1 samples as 1 1 1 1)
+
+== C: a multisampled pixel kept and put back ==
+  A8R8G8B8: keep 1x1 00000000 (create 00000000), keep same size 00000000; resolved 7fbcbcbc, overwritten then put back (1x1 00000000, same size 80004005) 7fbcbcbc; each sample MIN 0.25 resolved 202d2d2d, the untouched copy's 202d2d2d: same samples
+  A16B16G16R16F: keep 1x1 00000000 (create 00000000), keep same size 00000000; resolved 38003800, overwritten then put back (1x1 00000000, same size 80004005) 38003800; each sample MIN 0.25 resolved 30003000, the untouched copy's 30003000: same samples
+  A32B32G32R32F: keep 1x1 00000000 (create 00000000), keep same size 00000000; resolved 3f000000, overwritten then put back (1x1 00000000, same size 80004005) 3f000000; each sample MIN 0.25 resolved 3e000000, the untouched copy's 3e000000: same samples
+
+== D: where a multisampled draw's pixel shader runs ==
+  fully covered                                    4x: 4 samples, output (4.999998, 6.999998) scaled from the resolve (4.999998, 6.999998, 1)
+  fully covered                                    1x: 1 samples, output (4.999998, 6.999998) scaled from the resolve (4.999998, 6.999998, 1)
+  left edge at x 5.1: the centre not covered       4x: 2 samples, output (4.998437, 6.999998) scaled from the resolve (2.499218, 3.499999, 0.5)
+  left edge at x 5.1: the centre not covered       1x: 0 samples, output (0.000000, 0.000000) scaled from the resolve (0.000000, 0.000000, 0)
+  left edge at x 4.9: the centre covered           4x: 2 samples, output (5.001562, 6.999998) scaled from the resolve (2.500781, 3.499999, 0.5)
+  left edge at x 4.9: the centre covered           1x: 1 samples, output (5.001562, 6.999998) scaled from the resolve (5.001562, 6.999998, 1)
+  top edge at y 7.2: the centre not covered        4x: 1 samples, output (4.999998, 7.000781) scaled from the resolve (1.250000, 1.750195, 0.25)
+  top edge at y 7.2: the centre not covered        1x: 0 samples, output (0.000000, 0.000000) scaled from the resolve (0.000000, 0.000000, 0)
+  fully covered, MULTISAMPLEMASK 0x1               4x: 1 samples, output (4.874998, 6.624998) scaled from the resolve (1.218750, 1.656249, 0.25)
+  fully covered, MULTISAMPLEMASK 0x1               1x: 1 samples, output (4.999998, 6.999998) scaled from the resolve (4.999998, 6.999998, 1)
+  fully covered, MULTISAMPLEMASK 0x8               4x: 1 samples, output (5.124998, 7.374998) scaled from the resolve (1.281250, 1.843749, 0.25)
+  fully covered, MULTISAMPLEMASK 0x8               1x: 1 samples, output (4.999998, 6.999998) scaled from the resolve (4.999998, 6.999998, 1)
+  fully covered, MULTISAMPLEANTIALIAS FALSE        4x: 4 samples, output (4.999998, 6.999998) scaled from the resolve (4.999998, 6.999998, 1)
+  fully covered, MULTISAMPLEANTIALIAS FALSE        1x: 1 samples, output (4.999998, 6.999998) scaled from the resolve (4.999998, 6.999998, 1)
+  left edge at x 5.1, MULTISAMPLEANTIALIAS FALSE   4x: 0 samples, output (0.000000, 0.000000) scaled from the resolve (0.000000, 0.000000, 0)
+  left edge at x 5.1, MULTISAMPLEANTIALIAS FALSE   1x: 0 samples, output (0.000000, 0.000000) scaled from the resolve (0.000000, 0.000000, 0)
+
+== E: depth stencil formats ==
+  D16            surface yes, texture yes, 4x yes
+  D24S8          surface yes, texture yes, 4x yes
+  D24X8          surface yes, texture yes, 4x yes
+  INTZ           surface yes, texture yes, 4x no
+  D16_LOCKABLE   surface no, texture no, 4x no
+  D32F_LOCKABLE  surface yes, texture yes, 4x no
