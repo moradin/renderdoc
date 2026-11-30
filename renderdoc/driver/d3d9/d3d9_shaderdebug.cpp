@@ -39,6 +39,11 @@
 //   writes every target, a multisampled draw, or a pixel whose every fragment was rejected) it's a
 //   replacement writing four values a pass, which reads the last fragment drawn that passes the
 //   depth and stencil tests.
+// - A chosen primitive (DebugPixelInputs.primitive, 6.5, as pixel history gives it): a replacement
+//   draws the draw's primitives up to it (D3D9DrawParts, d3d9_drawparts.h) with the depth, stencil
+//   and alpha tests off, so its fragment is the last drawn, hidden or rejected as it may have been.
+//   The primitive is counted in its instance, so with instancing it's the last instance that
+//   reaches the pixel with it.
 // - The draw is replayed up to the event without its draw first, so depth and stencil are what the
 //   draw tests against. When the draw writes them, each pass draws to a copy of its depth stencil
 //   with its own depth and stencil state, so one draw's fragments test against each other as they
@@ -72,6 +77,7 @@
 // debugStatus, which the UI shows, as do pixel shaders the interpreter can't debug yet.
 
 #include "d3d9_device.h"
+#include "d3d9_drawparts.h"
 #include "d3d9_postvs.h"
 #include "d3d9_ps_debug.h"
 #include "d3d9_resources.h"
@@ -352,6 +358,19 @@ HRESULT CopyDepth(IDirect3DDevice9 *dev, IDirect3DSurface9 *from, IDirect3DSurfa
   return hr;
 }
 
+// A primitive DebugPixel is asked for (6.5), as pixel history gives it: its fragment is read by
+// drawing the draw's primitives up to it with the depth, stencil and alpha tests off, so it's the
+// last one drawn at the pixel, whether it was hidden, rejected or not. With instancing it's the
+// primitive of the last instance that reaches the pixel with it, since the primitive is counted
+// in its instance.
+struct ChosenPrimitive
+{
+  const D3D9DrawParts *parts = NULL;
+  uint32_t primitive = 0;
+  // the instance drawn, found by ReadPixelInputs
+  uint32_t instance = 0;
+};
+
 // Draws the event again with the readback passes and reads what they wrote at (x, y), into
 // results[pass][item], and for ps_2_x the same at the quad's other pixels (corners, see
 // QuadInputs), each empty when the draw doesn't write it. The replay is at the event without its
@@ -363,9 +382,14 @@ HRESULT CopyDepth(IDirect3DDevice9 *dev, IDirect3DSurface9 *from, IDirect3DSurfa
 // against each other as they did. When it can't be copied, the passes leave the draw's depth
 // stencil alone, and depthNote says so: they then read the last fragment drawn that passes the
 // tests as they were before the draw.
+//
+// With a chosen primitive (a replacement's passes), they draw the primitives up to it instead, with
+// the depth and stencil tests off, in the last instance that reaches the pixel with it; results is
+// empty when none does.
 bool ReadPixelInputs(WrappedD3DDevice9 *device, uint32_t eventId, uint32_t x, uint32_t y,
                      const D3D9BC::Program &prog, const D3D9DeviceState &state,
-                     D3D9Emu::ReadbackShader shader, rdcarray<D3D9Emu::ReadbackPass> &passes,
+                     ChosenPrimitive *chosen, D3D9Emu::ReadbackShader shader,
+                     rdcarray<D3D9Emu::ReadbackPass> &passes,
                      rdcarray<rdcarray<D3D9Emu::Vec4>> &results,
                      rdcarray<rdcarray<D3D9Emu::Vec4>> corners[3], rdcstr &depthNote, rdcstr &error)
 {
@@ -505,7 +529,7 @@ bool ReadPixelInputs(WrappedD3DDevice9 *device, uint32_t eventId, uint32_t x, ui
 
   // a copy of the depth stencil when the draw writes it, so its fragments test against each other
   dev->GetDepthStencilSurface(&objs.appDepth);
-  if(objs.appDepth)
+  if(objs.appDepth && !chosen)
   {
     DWORD zenable = 0, zwrite = 0, stencil = 0, stencilMask = 0;
     dev->GetRenderState(D3DRS_ZENABLE, &zenable);
@@ -560,6 +584,63 @@ bool ReadPixelInputs(WrappedD3DDevice9 *device, uint32_t eventId, uint32_t x, ui
     dev->SetRenderState(D3DRS_MULTISAMPLEANTIALIAS, FALSE);
     dev->SetRenderState(D3DRS_MULTISAMPLEMASK, 0xFFFFFFFF);
   }
+  // the chosen primitive's fragment is the last drawn, whatever the tests did with it
+  if(chosen)
+  {
+    dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
+    DWORD atoc = 0;
+    dev->GetRenderState(D3DRS_ADAPTIVETESS_Y, &atoc);
+    if(atoc == MAKEFOURCC('A', 'T', 'O', 'C'))
+      dev->SetRenderState(D3DRS_ADAPTIVETESS_Y, D3DFMT_UNKNOWN);
+  }
+
+  // the draw, or the primitives up to the chosen one, of its instance
+  auto drawEvent = [&](uint32_t prims) {
+    if(!chosen)
+    {
+      device->ReplayLog(0, eventId, eReplay_OnlyDraw);
+      return;
+    }
+    const bool ownScene = SUCCEEDED(dev->BeginScene());
+    chosen->parts->DrawInstance(dev, chosen->instance, prims);
+    if(ownScene)
+      dev->EndScene();
+  };
+
+  // what a draw leaves at the pixel, counted
+  auto samplesOf = [&](const std::function<void()> &draw) {
+    objs.query->Issue(D3DISSUE_BEGIN);
+    draw();
+    objs.query->Issue(D3DISSUE_END);
+    DWORD samples = 0;
+    while(objs.query->GetData(&samples, sizeof(samples), D3DGETDATA_FLUSH) == S_FALSE)
+    {
+    }
+    return samples;
+  };
+
+  // pass p's targets and shader, scissored to rect
+  auto bindPass = [&](size_t p, const RECT &rect) {
+    const D3D9Emu::ReadbackPass &pass = passes[p];
+    uint32_t bound = 1 | pass.ownTargets;
+    for(uint32_t t : pass.targets)
+      bound |= 1U << t;
+    // setting render target 0 resets the viewport and scissor rect
+    for(uint32_t t = 0; t < D3D9_NUM_RENDER_TARGETS; t++)
+    {
+      IDirect3DSurface9 *surf = NULL;
+      if(t < 4 && (bound & (1U << t)))
+        surf = t == 0 && ownColour0 ? objs.colour0 : objs.targets[t];
+      if(t < maxTargets)
+        dev->SetRenderTarget(t, surf);
+    }
+    dev->SetViewport(&state.Viewport);
+    dev->SetScissorRect(&rect);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+    dev->SetPixelShader(objs.shaders[p]);
+  };
 
   // the passes drawn with the scissor rect on (px, py) alone, false if the draw doesn't write it
   auto drawAt = [&](uint32_t px, uint32_t py, rdcarray<rdcarray<D3D9Emu::Vec4>> &out) {
@@ -583,41 +664,20 @@ bool ReadPixelInputs(WrappedD3DDevice9 *device, uint32_t eventId, uint32_t x, ui
         dev->SetDepthStencilSurface(objs.depthCopy);
       }
 
-      uint32_t bound = 1 | pass.ownTargets;
-      for(uint32_t t : pass.targets)
-        bound |= 1U << t;
-      // setting render target 0 resets the viewport and scissor rect
-      for(uint32_t t = 0; t < D3D9_NUM_RENDER_TARGETS; t++)
+      bindPass(p, rect);
+
+      const uint32_t prims = chosen ? chosen->primitive + 1 : 0;
+      if(p == 0)
       {
-        IDirect3DSurface9 *surf = NULL;
-        if(t < 4 && (bound & (1U << t)))
-          surf = t == 0 && ownColour0 ? objs.colour0 : objs.targets[t];
-        if(t < maxTargets)
-          dev->SetRenderTarget(t, surf);
-      }
-      dev->SetViewport(&state.Viewport);
-      dev->SetScissorRect(&rect);
-      dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
-      dev->SetPixelShader(objs.shaders[p]);
-
-      const bool countSamples = p == 0;
-      if(countSamples)
-        objs.query->Issue(D3DISSUE_BEGIN);
-
-      device->ReplayLog(0, eventId, eReplay_OnlyDraw);
-
-      if(countSamples)
-      {
-        objs.query->Issue(D3DISSUE_END);
-        DWORD samples = 0;
-        while(objs.query->GetData(&samples, sizeof(samples), D3DGETDATA_FLUSH) == S_FALSE)
-        {
-        }
-        if(samples == 0)
+        if(samplesOf([&]() { drawEvent(prims); }) == 0)
         {
           out.clear();
           return true;
         }
+      }
+      else
+      {
+        drawEvent(prims);
       }
 
       for(size_t k = 0; k < pass.items.size(); k++)
@@ -643,7 +703,29 @@ bool ReadPixelInputs(WrappedD3DDevice9 *device, uint32_t eventId, uint32_t x, ui
     return true;
   };
 
-  bool ok = drawAt(x, y, results);
+  // the last instance whose chosen primitive reaches the pixel: one more fragment with it than
+  // without it
+  bool reached = true;
+  if(chosen)
+  {
+    const RECT rect = {LONG(x), LONG(y), LONG(x + 1), LONG(y + 1)};
+    bindPass(0, rect);
+    reached = false;
+    const uint32_t p = chosen->primitive;
+    for(uint32_t i = chosen->parts->instances; i-- > 0 && !reached;)
+    {
+      chosen->instance = i;
+      const DWORD with = samplesOf([&]() { drawEvent(p + 1); });
+      const DWORD without = p == 0 ? 0 : samplesOf([&]() { drawEvent(p); });
+      reached = with > without;
+    }
+  }
+
+  bool ok = true;
+  if(reached)
+    ok = drawAt(x, y, results);
+  else
+    results.clear();
 
   // ps_2_x's neighbours, which ps_3_0 reads with vPos instead
   if(ok && !results.empty() && prog.version.major < 3 && gradients)
@@ -716,8 +798,7 @@ ShaderDebugTrace *D3D9Replay::DebugVertex(uint32_t eventId, uint32_t vertid, uin
 ShaderDebugTrace *D3D9Replay::DebugPixel(uint32_t eventId, uint32_t x, uint32_t y,
                                          const DebugPixelInputs &inputs)
 {
-  // the sample and primitive aren't chosen: see the top of the file
-  (void)inputs;
+  // the sample isn't chosen: see the top of the file. The primitive is (6.5).
 
   const ActionDescription *action = m_pDevice->GetAction(eventId);
   if(action == NULL || !(action->flags & ActionFlags::Drawcall))
@@ -750,6 +831,28 @@ ShaderDebugTrace *D3D9Replay::DebugPixel(uint32_t eventId, uint32_t x, uint32_t 
 
   data->consts = data->emu.ApplyLiterals(ToConstants(state.PixelShaderConstants));
 
+  // A chosen primitive (6.5), as pixel history gives it, is read by a replacement drawing the
+  // primitives up to it. A draw that can't be drawn in parts, or a primitive that doesn't reach the
+  // pixel, is debugged as if none was chosen, as D3D11 does.
+  D3D9DrawParts parts;
+  ChosenPrimitive chosen;
+  bool useChosen = false;
+  if(inputs.primitive != ~0U)
+  {
+    chosen.parts = &parts;
+    chosen.primitive = inputs.primitive;
+    if(!parts.Init(m_pDevice, m_pDevice->GetReal(), eventId))
+      RDCWARN(
+          "Pixel (%u, %u) at event %u: primitive %u isn't debugged on its own, since the draw "
+          "can't be drawn in parts",
+          x, y, eventId, inputs.primitive);
+    else if(inputs.primitive >= parts.primCount)
+      RDCWARN("Pixel (%u, %u) at event %u: the draw has no primitive %u, only %u", x, y, eventId,
+              inputs.primitive, parts.primCount);
+    else
+      useChosen = true;
+  }
+
   // Which fragment (5.10): the original shader with its inputs written alongside keeps its
   // texkill, oDepth and the draw's alpha test, so it reads the fragment the GPU wrote. When it
   // can't (ps_1_x, a shader writing every target), or every fragment was rejected, a replacement
@@ -759,10 +862,42 @@ ShaderDebugTrace *D3D9Replay::DebugPixel(uint32_t eventId, uint32_t x, uint32_t 
   rdcarray<rdcarray<D3D9Emu::Vec4>> results, corners[3];
   rdcstr error, depthNote, fragment;
   bool read = false;
-  if(prog.version.major >= 2)
+  if(useChosen)
   {
-    read = ReadPixelInputs(m_pDevice, eventId, x, y, prog, state, D3D9Emu::ReadbackShader::Original,
-                           passes, results, corners, depthNote, error);
+    read = ReadPixelInputs(m_pDevice, eventId, x, y, prog, state, &chosen,
+                           D3D9Emu::ReadbackShader::Replacement, passes, results, corners,
+                           depthNote, error);
+    if(read && !results.empty())
+    {
+      fragment = parts.instances > 1
+                     ? StringFormat::Fmt("primitive %u's fragment, of instance %u",
+                                         chosen.primitive, chosen.instance)
+                     : StringFormat::Fmt("primitive %u's fragment", chosen.primitive);
+    }
+    else
+    {
+      RDCWARN(
+          "Pixel (%u, %u) at event %u: primitive %u doesn't reach it%s%s, so it's debugged as if "
+          "none was chosen",
+          x, y, eventId, chosen.primitive, read ? "" : ": ", read ? "" : error.c_str());
+      read = false;
+      error.clear();
+      passes.clear();
+      results.clear();
+      for(auto &c : corners)
+        c.clear();
+      m_pDevice->RestoreReplayDrawState(state);
+    }
+  }
+  if(!fragment.empty())
+  {
+    // the chosen primitive's fragment was read
+  }
+  else if(prog.version.major >= 2)
+  {
+    read = ReadPixelInputs(m_pDevice, eventId, x, y, prog, state, NULL,
+                           D3D9Emu::ReadbackShader::Original, passes, results, corners, depthNote,
+                           error);
     if(read && !results.empty())
     {
       fragment = "the fragment the draw wrote";
@@ -784,6 +919,9 @@ ShaderDebugTrace *D3D9Replay::DebugPixel(uint32_t eventId, uint32_t x, uint32_t 
   }
   if(!read || results.empty())
   {
+    // the original's passes changed the device's state
+    if(prog.version.major >= 2)
+      m_pDevice->RestoreReplayDrawState(state);
     if(fragment.empty())
       fragment =
           "the last fragment drawn that passes the depth and stencil tests, which its texkill or "
@@ -793,9 +931,9 @@ ShaderDebugTrace *D3D9Replay::DebugPixel(uint32_t eventId, uint32_t x, uint32_t 
     for(auto &c : corners)
       c.clear();
     depthNote.clear();
-    read =
-        ReadPixelInputs(m_pDevice, eventId, x, y, prog, state, D3D9Emu::ReadbackShader::Replacement,
-                        passes, results, corners, depthNote, error);
+    read = ReadPixelInputs(m_pDevice, eventId, x, y, prog, state, NULL,
+                           D3D9Emu::ReadbackShader::Replacement, passes, results, corners,
+                           depthNote, error);
     if(read && results.empty())
     {
       read = false;

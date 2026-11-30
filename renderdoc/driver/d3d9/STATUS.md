@@ -430,7 +430,7 @@ values and why each failed, offers "Debug Pixel" with the fragment's primitive i
 | 6.2 | ~~**Events and their values:** `PixelHistory` lists each event that touched the pixel, one modification each, with `preMod` and `postMod` colour (1x1 StretchRect) and depth and stencil (bisection at the pixel); Clear, ColorFill, the copies and GenerateMipSubLevels as `directShaderWrite`; `pixelHistory` on. A new `D3D9_Pixel_History` demo, modelled on `D3D11_Pixel_History` with the same markers where D3D9 can, which also records the target's pixel natively after each event~~ | Done, see "Pixel history" below (`d3d9_step6_2_events_values.md`). As on D3D11, Clear and ColorFill are modifications of their own rather than `directShaderWrite`, which only the copies and GenerateMipSubLevels are |
 | 6.3 | ~~**Why fragments failed:** the occlusion query per test above, for every shader model and fixed function~~ | Done, see "Pixel history" below (`d3d9_step6_3_failures.md`). The queries turn the stages back on cumulatively, in pipeline order, rather than one test at a time. User clip planes are reported as `viewClipped`, which qrenderdoc now shows ("View clipped"). The sample mask only fails on multisampled targets: on single sampled ones it does nothing |
 | 6.4 | ~~**Fragments within a draw:** the count, each fragment's `shaderOut` (colour and depth) and `postMod`, the `preMod`s chained, per fragment depth failures (`CheckDepthTestQuantised`) and discards, with blending~~ | Done, see "Pixel history" below (`d3d9_step6_4_fragments.md`). Not with stencil counting as planned: that replaces the draw's own stencil test and can't place discarded fragments. Instead each fragment's primitive is found by bisection (planned for 6.5), and the primitives up to it are drawn from the pixel as it was before the draw, put back exactly each time. So blending, depth and stencil within the draw are exact, and primitive IDs are reported |
-| 6.5 | **Primitive IDs and debugging:** the bisection is done (6.4); left are tests of each topology (fans, lines, points, point sprites), DrawIndexedPrimitiveUP and instancing with divisors, and `DebugPixel` honouring `DebugPixelInputs.primitive` | Primitive IDs as the demo drew them; debugging a fragment from the pixel history gives that fragment's outputs, including a hidden one, a ps_1_x one and one rejected by the alpha test |
+| 6.5 | ~~**Primitive IDs and debugging:** the bisection is done (6.4); left are tests of each topology (fans, lines, points, point sprites), DrawIndexedPrimitiveUP and instancing with divisors, and `DebugPixel` honouring `DebugPixelInputs.primitive`~~ | Done, see "Debugging a fragment's primitive" under "Debugging pixel shaders" below (`d3d9_step6_5_debug_primitive.md`). Debugging a fragment with its primitive gives what the GPU's shader output for it, bit for bit, hidden by the depth test, failing the stencil test or rejected by the alpha test. Not ps_1_x: those can't be debugged at all until 5.9. The topologies' fragments are the GPU's |
 | 6.6 | **Formats and targets:** each render target format, mips and cube faces of render target textures, depth stencil formats as the target (D16, D24S8, D24X8, INTZ), multisampled targets (resolved values; `sub.sample` only through `sampleMasked`), sRGB writes | The demo's batches per format pass |
 | 6.7 | **Finishing:** where it fits, the D3D9 test runs upstream's shared `rdtest.Pixel_History` checks (`util/test/rdtest/shared/Pixel_History.py`, used by D3D11, D3D12, GL and Vulkan) and a blend test like `D3D12_Blend_Pixel_History`; the docs (`docs/how/how_inspect_pixel.rst`), README, STATUS.md; UI screenshots; how long a busy pixel takes. Two things from 6.4 for the shared checks: its "300 Instances" draw is drawn once on D3D9 (the shader reads no instance data), and it expects a draw's fragments to have unknown stencil (-2), where D3D9 reports it | Tests pass on x64; UI screenshots of the history, Debug Pixel and Go to primitive from it |
 
@@ -483,11 +483,15 @@ they lead to:
     test are, but write nothing.
   - So 6.4 counts twice, as D3D11 does: with a shader that doesn't discard and the alpha test
     off, and with the original shader.
-- **Primitive IDs** (6.5) come from prefixes, which keep each triangle's winding: the fragment
+- **Primitive IDs** (6.4) come from prefixes, which keep each triangle's winding: the fragment
   counts of primitives 0 to p-1 and 0 to p, or with instancing the instances before whole and the
   instance alone.
-  - The first fragment of primitive p is picked out of the prefix ending with it with stencil
-    EQUAL, so debugging a chosen fragment draws no primitive on its own either.
+  - Debugging a chosen fragment (6.5) draws the primitives up to it, in its instance alone, with
+    the depth, stencil and alpha tests off, so it's the last one drawn at the pixel: no primitive
+    is drawn on its own either. Measured with the topologies' draws (6.5): fans, line lists and
+    strips, point lists, point sprites, DrawIndexedPrimitiveUP and an instance divisor of 2 all
+    draw in parts what they draw whole, and the fan's culled triangle and the lines and points
+    away from the pixel add nothing there.
 - **Depth clipping** can't be turned off: fragments outside the depth range aren't drawn, whatever
   `D3DRS_CLIPPING` says (with hardware vertex processing). So `depthClipped` is never set, and a
   draw whose fragments at the pixel are all clipped in depth isn't listed.
@@ -560,7 +564,7 @@ The tests (`util/test/tests/D3D9`, and `tests/D3D11/D3D11_D3DPERF_Markers.py`) s
 | `D3D9_Custom_Shaders` | Custom display shaders. The demo samples each of its textures natively with a ps_3_0 shader and writes what the GPU returned; the test builds the same shader as a custom shader and checks its output against that at 6 texels of every subresource: a default pool 2D texture with 3 mips, a managed one (decoded on the CPU until step 8 moved replay to a plain D3D9 device, sampled directly since), L8 (sampled as L, L, L, 1), a cube and a volume texture with 2 mips, a render target surface, and a D24S8 depth stencil (depth and stencil from its clears). `SV_Position` and `TEXCOORD0` match the native draw. The prefix's values (`RD_TexDim`, the mip, slice, sample and type, the range) are checked for each texture, a global the prefix doesn't fill is 0, `Texture2D` and `SamplerState` sample like `sampler2D`, the UI's template builds, and a shader with an error or for ps_2_0 doesn't |
 | `D3D9_Shader_Editing` | Shader editing. The demo draws nine quads with vs_1_1, vs_2_0 and vs_3_0, ps_1_1, ps_1_4, ps_2_0 and ps_3_0 shaders, bound when the frame starts, by a state block recorded before the frame, by `Set*Shader`, created during the frame, shared by two draws, and with fixed function pixel processing; natively it draws the scene with each of 10 edits in place of the original and writes what the GPU drew at 36 texels. The test builds each edit (HLSL, assembly or bytecode), replaces the original and checks the texels against the GPU's, checks the pipeline state (the original's ID, the edit's reflection) and, for vertex shaders, VS Out; then removes it and checks the original is back. An edit with a constant table keeps it, and the assembly edit, which has none, has the original's names. Every shader's disassembly assembles back to the same instructions, with no constant table, and replacing the original gives it the original's constants and samplers exactly (the 7 shaders with a table). Errors (HLSL, assembly, ps_1_x HLSL, a profile or bytecode of the other stage, bytecode with no end token, other stages) are reported, HLSL with no profile is shader model 3, a pixel shader doesn't replace a vertex shader, and freeing a replacement removes it |
 | `D3D9_Shader_Debug_Zoo` | Vertex shader debugging. Each vertex of each instance of the vs_1_1 (hand assembled: `m4x4`, `a0` relative addressing, `expp`, `logp`, `lit`, `dst`, `frc`, comparisons, `oFog`, `oPts`), vs_2_0 (HLSL: a `loop` by `i0` over a relatively addressed array, a branch on `b0`, `sincos`, `pow`), vs_2_x (assembly: predicates, `setp`, `if_lt`, `break_gt`, a call), vs_3_0 (HLSL: a dynamic loop with a `break`, `texldl`) and instanced vs_3_0 (base vertex, start index, 2 instances) draws is debugged with `check_vertex_debug`: its outputs, through the trace's source variables, equal VS Out exactly, and `process_trace` steps the changes forwards and backwards consistently. Each step is on an instruction of the disassembly (not a declaration), registers are named and sized by register (`oFog` 1 column, `aL` an integer, `p0` booleans), the API says it can debug shaders, the fixed function draw says why it can't be debugged, and `DebugVertex` on the fixed function draw gives no debugger. The pipeline state's model for the vs_2_x shader is `vs_2_x`. Since 5.3 also a vs_2_x draw with nested calls (`rep` around `call l1`, which calls `l3`, then `callnz l2, b0`) and a vs_3_0 HLSL draw whose constant table has a row_major matrix, an array of structs, a matrix with two of its columns allocated and a bool array, and which makes an infinity (`1 / zero`). Every state's call stack ends with the label its instruction is in, and the call stacks each draw goes through are the expected ones; only `texldl` is flagged as a sample, and only the steps writing a NaN or infinity to a component they write (the names draw's `rcp` and the `mul` after it) are flagged as such. The names draw's constants are named, shaped and placed as the table allocates them (`texMat` as 4x2, nothing for `lights[2]`), each named register is also under "Registers", values read through them are the application's, and the compiler's literals are under "Literals" and nowhere else Since 5.7 also pixel shader debugging, with draws to two A32B32G32R32F targets of a ps_2_0 shader (arithmetic on colours and coordinates with constants), a ps_2_x one (`ps_2_a`: `ddx`, `ddy` and two targets) and a ps_3_0 one (vPos, vFace with a clockwise and a counter-clockwise triangle, a loop, a branch, derivatives, two targets and oDepth), each two triangles whose vertices have different w. The demo writes what the GPU wrote at 7 pixels of each (a whole quad, and others either side of the diagonal) natively; at each, the replay's pixels have to be those bit for bit, and the debugged pixel's `oC#` too, within 1e-6 relative for ps_2_0 and 1e-5 with derivatives, where the driver fuses a `mul` and an `add` (each difference is logged). `oDepth` has to match the D24S8 target to 24 bits, and `process_trace` has to step consistently. The ps_3_0 trace's vPos is the pixel, its vFace +1 or -1 by the triangle, `oC0`, `oC1`, `oDepth` (1 column) and `r0` are listed, and every step is on an instruction. A ps_1_1 draw says why it can't be debugged yet, and gives no debugger, as don't a pixel outside a draw and the fixed function draw's pixel. Since 5.8 also lookups and transcendentals, in 12 more draws (two more pairs of targets): `texld`, `texldp` and `texldb` of a trilinear mipmapped texture (ps_2_0), `texldd` with derivatives from `ddx`/`ddy` on an anisotropic sampler (ps_2_a), and in ps_3_0 a rotated anisotropic mapping, a cube and a volume texture with mips (`texldb`, `texldl`), a border colour with `texldl`, sRGB, a managed texture with `SetLOD(2)`, an 8x8 D24S8 shadow map drawn in the frame (`texldp` and `texldb`, compared and filtered), samplers with nothing bound, the 4x4 point sampled float texture, and transcendentals in HLSL and assembled. The debugger's outputs have to be the GPU's bit for bit at all 7 pixels of each, but the HLSL transcendentals' (1e-6, logged). The steps that sampled, and only those, are flagged as such, by instruction, and a trace stepped with the replay at another event still gives the GPU's outputs. A draw the GPU can't make (no D24S8 textures, no sRGB reads) is left out natively and skipped, with a line in the log. Since 5.10 also which fragment, in 8 more draws (two more pairs of targets, one whose first target is A8R8G8B8, one 4x multisampled with its own depth stencil): overlapping layers in one draw where depth writes with `texkill` (ps_3_0), `texkill` (ps_2_0), the alpha test (ps_2_a, with derivatives), stencil writes with `texkill` (ps_3_0) and the alpha test on the A8R8G8B8 target (whose oC0 is compared as it stores it) decide which is written, point sprites (ps_2_a), centroid inputs (ps_3_0), and depth layers on the multisampled target. The debugger's outputs have to be the GPU's bit for bit at all 7 pixels of each |
-| `D3D9_Pixel_History` | Pixel history. The demo draws `D3D11_Pixel_History`'s batch (upstream's shared vertices and markers, where D3D9 has the feature) and then D3D9's own writes: a Clear with rects, one limited by the viewport and the scissor rect, ColorFill, StretchRect, UpdateSurface, a fixed function UP draw and an indexed draw with a base vertex, then draws made to fail D3D9's tests at one probe and pass at another: the alpha test (fixed function and ps_3_0), texkill (ps_1_1 and ps_2_0), two-sided stencil, a user clip plane, and sample masks of 0 and 0x5, then (single sampled only) draws with several fragments at a probe: blended layers, stencil layers that fail, pass and fail as the draw's own fragments change the stencil, texkill and fixed function alpha test layers, a strip folded so that its odd triangle 3 covers the probe, 4 instanced layers and 300 instances. Those go into an A8R8G8B8 target with an INTZ depth stencil, then into one with no depth stencil, then (only the clear and the failure tests) into a 4x multisampled one. Natively its third frame records 47 probe pixels before each batch and after every event (697 events): the colour (resolved when multisampled), the depth (INTZ sampled) and stencil (stencil tests), and for each draw the samples it leaves at the probe with the pipeline's stages turned on one after another (occlusion queries, as pixel history makes), and on single sampled targets its fragments there: each one's primitive (the draw's first n primitives drawn), whether the shader kept it, its shader output (a float target and a scratch INTZ depth stencil) and, when there are several, the pixel after it (the batch repeated from its start and the primitives up to it drawn, inside an occlusion query). The test checks every probe's history of the colour target of each batch and of the depth stencil, at the batch's last event: the events listed are exactly the draws the native queries found (for the depth stencil, those with the depth or stencil test on) and the clears and copies whose rectangles hold the probe; each one's colour before and after is the GPU's bit for bit, its depth within 1e-7 and its stencil exactly; each draw's failure flags are exactly the first stage that left nothing natively, and none for clears and copies; a draw with fragments natively is exactly those fragments, each with the native primitive, failure (discarded, depth, stencil), shader output bit for bit (none when discarded) and pixel after it, chained to the next's before; copies and only copies are direct writes; a colour target's clears and copies and the batches without a depth stencil have no depth (-1), the depth stencil's modifications no colour. A table in the test says how each failing draw is made to fail at its probes, per batch, and another which fragments each draw with several has (primitive and result), and the native run has to agree. At "Simple Test" only the events up to it are listed. `APIProperties.pixelHistory` is on |
+| `D3D9_Pixel_History` | Pixel history. The demo draws `D3D11_Pixel_History`'s batch (upstream's shared vertices and markers, where D3D9 has the feature) and then D3D9's own writes: a Clear with rects, one limited by the viewport and the scissor rect, ColorFill, StretchRect, UpdateSurface, a fixed function UP draw and an indexed draw with a base vertex, then draws made to fail D3D9's tests at one probe and pass at another: the alpha test (fixed function and ps_3_0), texkill (ps_1_1 and ps_2_0), two-sided stencil, a user clip plane, and sample masks of 0 and 0x5, then (single sampled only) draws with several fragments at a probe: blended layers, stencil layers that fail, pass and fail as the draw's own fragments change the stencil, texkill, fixed function and ps_3_0 alpha test layers, a strip folded so that its odd triangle 3 covers the probe, 4 instanced layers, 300 instances, and the topologies (6.5): a fan folded back with its middle triangle culled, a line list and a line strip with lines crossing the probe and lines not, a point list, point sprites of 6 pixels, blended DrawIndexedPrimitiveUP layers, and 6 instances with an instance divisor of 2. Those go into an A8R8G8B8 target with an INTZ depth stencil, then into one with no depth stencil, then (only the clear and the failure tests) into a 4x multisampled one. Natively its third frame records 55 probe pixels before each batch and after every event (713 events): the colour (resolved when multisampled), the depth (INTZ sampled) and stencil (stencil tests), and for each draw the samples it leaves at the probe with the pipeline's stages turned on one after another (occlusion queries, as pixel history makes), and on single sampled targets its fragments there: each one's primitive (the draw's first n primitives drawn), whether the shader kept it, its shader output (a float target and a scratch INTZ depth stencil), with the alpha test its output with the alpha test off too, and, when there are several, the pixel after it (the batch repeated from its start and the primitives up to it drawn, inside an occlusion query). The test checks every probe's history of the colour target of each batch and of the depth stencil, at the batch's last event: the events listed are exactly the draws the native queries found (for the depth stencil, those with the depth or stencil test on) and the clears and copies whose rectangles hold the probe; each one's colour before and after is the GPU's bit for bit, its depth within 1e-7 and its stencil exactly; each draw's failure flags are exactly the first stage that left nothing natively, and none for clears and copies; a draw with fragments natively is exactly those fragments, each with the native primitive, failure (discarded, depth, stencil), shader output bit for bit (none when discarded) and pixel after it, chained to the next's before; copies and only copies are direct writes; a colour target's clears and copies and the batches without a depth stencil have no depth (-1), the depth stencil's modifications no colour. A table in the test says how each failing draw is made to fail at its probes, per batch, and another which fragments each draw with several has (primitive and result), and the native run has to agree. At "Simple Test" only the events up to it are listed. Then (6.5) each colour target draw with several fragments at a probe, and the designed ones, is debugged at the probe with each primitive (`DebugPixelInputs.primitive`, the last fragment with it): the debugged oC0 has to be the shader's native output for that fragment with the alpha test off, within 1e-6 relative (all bit for bit so far); fragments `texkill` discarded have to debug, with nothing to compare; and the fan's culled primitive and primitive 99 have to debug as no primitive does. `APIProperties.pixelHistory` is on |
 | `D3D11_D3DPERF_Markers` | `d3d11_d3dperf_check.py`: the markers nest as drawn, with their colours |
 
 What they don't cover:
@@ -2502,6 +2506,47 @@ at a time (the interpreter below), with its lookups and transcendentals made on 
     read sample 0 instead: the driver then shades at the sample (measured). D3D9 has no multiple
     render targets with multisampling, so these are read by a replacement, one value a pass.
 
+### Debugging a fragment's primitive
+
+Step 6.5 (`d3d9_step6_5_debug_primitive.md`): `DebugPixel` honours `DebugPixelInputs.primitive`,
+which the pixel history window's "Debug Pixel" passes for the fragment it's on.
+
+- **How.** The draw's parts are drawn as pixel history draws them (`D3D9DrawParts`,
+  `d3d9_drawparts.h`, now shared): the readback is a replacement drawing the primitives up to the
+  chosen one, from the draw's first vertex, with the depth, stencil and alpha tests off (and alpha
+  to coverage), so the chosen primitive's fragment is the last one drawn at the pixel and its inputs
+  are what's read, whether it was hidden, failed the stencil test, or was rejected by `texkill` or
+  the alpha test. Everything else is the draw's, as for the other readbacks.
+- **Instancing.** The primitive is counted in its instance, as pixel history gives it, so it's the
+  primitive of the last instance that reaches the pixel with it: occlusion queries of each instance
+  drawn alone, from the last, with and without the primitive. As D3D11 picks the last fragment with
+  the primitive. That's the last fragment pixel history lists with it.
+- **When it can't.** A primitive that doesn't reach the pixel (culled, elsewhere, or past the
+  draw's count), or a draw that can't be drawn in parts (a patch, a UP draw whose data wasn't
+  kept), is debugged as if no primitive was chosen, with a warning in the log, as D3D11 does.
+- **The device's state** is now put back between the attempts at a pixel (the chosen primitive, the
+  original shader, a replacement), which each change it: before, a replacement after the original
+  saw the scissor test the original turned on.
+- ps_1_x shaders can't be debugged at all until 5.9, primitive or not.
+- `docs/how/how_debug_shader.rst`'s D3D9 section says to debug another fragment from the pixel
+  history. It said D3D9 had no pixel history, which was out of date since 6.2.
+
+Tested by `D3D9_Pixel_History` (its debugging part, see "Automated tests"): each draw with several
+fragments at a probe (and the designed single ones), for each primitive the last fragment with it,
+debugged with its primitive, against the shader output the GPU gave natively for that fragment with
+the depth, stencil and alpha tests off: in the batches with and without a depth stencil, 336 of 336
+output components bit for bit, among them 2 fragments hidden by the depth test, 2 failing the
+stencil test, 2 rejected by the alpha test, the last instances of the instanced draws, point
+sprites, lines and a fan. 6 fragments discarded by `texkill` can't be compared (natively they
+output nothing) but debug. The fan's culled primitive and one past its count debug as no primitive
+does. Fixed function and ps_1_x draws aren't debugged. Not covered: ps_1_x (5.9); multisampled
+draws with a primitive (pixel history doesn't split them yet, 6.6); a wireframe primitive with two
+fragments at the pixel (the last is read); choosing an instance.
+
+Without a primitive, a draw whose depth stencil can't be copied for the readback (an INTZ texture,
+5.10's "Not covered") still can't debug fragments its own earlier fragments let through: the
+demo's stencil layers say there's nothing to debug. With their primitives they debug.
+
 Tested by `D3D9_Shader_Debug_Zoo` (7 pixels in each of a ps_2_0, a ps_2_x and a ps_3_0 draw to
 A32B32G32R32F targets, with perspective, against the demo's native readback and the replay; since
 5.8 also 13 draws that look up or run transcendentals, and since 5.10 8 draws of which fragment)
@@ -2571,8 +2616,9 @@ change:
     constant blocks, samplers, source variables and `instInfo`; `ContinueDebug` gives the states
     in order until it gives none, and none again after that; every call stack starts with "main".
     The vertex's `oPos` is VS Out's, and the pixels' `oC0` the GPU's.
-  - `DebugPixelInputs`' `sample`, `primitive` and `view` change nothing: a multisampled pixel with
-    samples 0 to 3 gives what the defaults give, the fragment at the centre. Its default is
+  - `DebugPixelInputs`' `sample` and `view` change nothing: a multisampled pixel with samples 0
+    to 3 gives what the defaults give, the fragment at the centre. (`primitive` chooses the
+    fragment since 6.5.) Its default is
     `ReplayController.NoPreference` (the docs' `NoPreference`; there's no `renderdoc.NoPreference`).
   - A ps_1_1 shader's reflection isn't debuggable and says why; `DebugPixel` there,
     `DebugThread` and `DebugMeshThread` (D3D9 has no compute or mesh shaders) give a trace without
@@ -2699,8 +2745,7 @@ Decisions:
 - The stencil after a draw's fragments is reported, not -2 ("unknown") as D3D11 does. Upstream's
   shared test expects -2 between a draw's fragments, which 6.7 has to decide on.
 
-Not done yet, in later chunks: debugging a fragment's own primitive (6.5), the fragments of draws to
-multisampled targets, formats that can't be read with a 1x1 copy (A8, L8 and L16), per sample values,
+Not done yet, in later chunks: the fragments of draws to multisampled targets, formats that can't be read with a 1x1 copy (A8, L8 and L16), per sample values,
 and whether a chosen sample (`sub.sample`) was masked (6.6).
 
 Limitations:
@@ -2720,10 +2765,13 @@ Limitations:
 - When a fragment fails and both the depth and the stencil test are on, which failed is decided by
   comparing its depth with the stored one before it: the depth test if that fails, as it comes first.
 
-Tested by `D3D9_Pixel_History` (see "Automated tests"): 47 probe pixels of three batches, the
+Tested by `D3D9_Pixel_History` (see "Automated tests"): 55 probe pixels of three batches, the
 colour target of each and the depth stencil of one, every listed event's values against the GPU's
 native values, every listed draw's failure against the native run's queries, and every fragment's
-primitive, failure, shader output and values against the native run's.
+primitive, failure, shader output and values against the native run's. Since 6.5 that includes
+a fan with a culled triangle, line lists and strips, point lists, point sprites,
+DrawIndexedPrimitiveUP, an instance divisor of 2 and alpha tested ps_3_0 layers; and debugging the
+fragments with their primitives ("Debugging a fragment's primitive").
 
 ## Pixel shader interpreter (steps 5.5 and 5.6)
 
@@ -2850,7 +2898,7 @@ Unlock wrote. With `-c zip.xml` the contents are stored as files in the zip next
   `d3d9_ffp_vertex.*` (fixed function vertex processing). The last two are portable and unit
   tested. `d3d9_postvs.h` has the snapshot of a draw that VS Out and debugging both use.
 - `d3d9_shaderdebug.cpp` - shader debugging: `DebugVertex`, `DebugPixel` (reading the pixel's
-  inputs back from the GPU, from the fragment it wrote), `ContinueDebug`, `FreeDebugger`. The traces are made by
+  inputs back from the GPU, from the fragment it wrote or the chosen primitive's), `ContinueDebug`, `FreeDebugger`. The traces are made by
   `d3d9_vs_debug.*` (`D3D9Emu::VSDebugger`, and `StepDebugger`, which both debuggers share) and
   `d3d9_ps_debug.*` (`D3D9Emu::PSDebugger`, the shaders that read the inputs back and that make
   lookups and transcendentals on the GPU, and `PSLookupCache`), which are portable and unit
@@ -2867,6 +2915,8 @@ Unlock wrote. With `-c zip.xml` the contents are stored as files in the zip next
 - `d3d9_counters.cpp` - the GPU duration and samples passed counters.
 - `d3d9_pixelhistory.cpp` - pixel history: which events wrote a pixel, its values before and
   after each, why a draw's fragments there failed, and the fragments within a draw.
+- `d3d9_drawparts.h` - `D3D9DrawParts`: a draw's parameters from its chunk, to draw its first
+  primitives or one instance's, for pixel history and for debugging a fragment's primitive.
 - `d3d9_pipestate.cpp` also records resource usage while loading (`AddDrawUsage`, `GetUsage`).
 - Failed calls: `RecordFailedCall` (`d3d9_device.h`, `d3d9_device.cpp`), the `RECORD_FAILED_CALL`
   macros in `d3d9_device_wrap.cpp`, and `Serialise_FailedCall` in `d3d9_device_serialise.cpp`.

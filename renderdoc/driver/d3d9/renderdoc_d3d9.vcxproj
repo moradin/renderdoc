@@ -150,6 +150,7 @@
     <ClInclude Include="d3d9_shader_reflect.h" />
     <ClInclude Include="d3d9_vs_emulate.h" />
     <ClInclude Include="d3d9_vs_debug.h" />
+    <ClInclude Include="d3d9_drawparts.h" />
     <ClInclude Include="d3d9_ps_debug.h" />
     <ClInclude Include="d3d9_ps_emulate.h" />
     <ClInclude Include="d3d9_postvs.h" />

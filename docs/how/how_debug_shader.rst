@@ -84,7 +84,8 @@ A pixel is debugged much as on D3D11. The event is drawn again with the original
 Which fragment is debugged:
 
 * It's the one the GPU wrote. The shader's own ``texkill`` and depth output, and the draw's alpha test, choose the fragment as they did, and when the draw writes depth or stencil it's drawn again on a copy of the depth stencil, so the draw's own triangles test against each other.
-* D3D9 has no pixel history. If the draw doesn't write the pixel, RenderDoc says it couldn't debug it.
+* To debug another fragment, debug it from the pixel history: that debugs the fragment of its primitive, even one the depth or stencil test hid or ``texkill`` or the alpha test rejected. The primitive is counted in its instance, so with instancing it's the primitive of the last instance that reaches the pixel.
+* If the draw doesn't write the pixel, RenderDoc says it couldn't debug it.
 * Where ``texkill`` or the alpha test rejected every fragment at the pixel, the fragment that would have been written without them is debugged. The log says so.
 * On a multisampled target it's the fragment covering the pixel centre. D3D9 doesn't allow multiple render targets with multisampling, so there the inputs are read by a shader of RenderDoc's own: ``texkill`` and the alpha test don't choose the fragment, and it's the last one drawn that passes the depth and stencil tests.
 * The ``sample``, ``primitive`` and ``view`` of :class:`~renderdoc.DebugPixelInputs` are ignored.

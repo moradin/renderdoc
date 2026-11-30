@@ -1,0 +1,49 @@
+Basic / Depth Test (275, 258): covered 1 stages 6,5,5,5,5,5,4,4
+    prim 0 depth out [0.0, 1.0, 0.0, 2.75] after ff00ffff st 0 debug [0.0, 1.0, 0.0, 2.75]
+    prim 1 passed out [1.0, 1.0, 0.0, 2.75] after ffff00ff st 0 debug [1.0, 1.0, 0.0, 2.75]
+    prim 2 depth out [1.0, 0.0, 0.0, 2.75] after ffff00ff st 0 debug [1.0, 0.0, 0.0, 2.75]
+    prim 3 passed out [0.0, 0.0, 1.0, 2.75] after 0000ffff st 0 debug [0.0, 0.0, 1.0, 2.75]
+    prim 4 passed out [1.0, 1.0, 1.0, 2.75] after ffffffff st 0 debug [1.0, 1.0, 1.0, 2.75]
+Basic / Discard Layers (256, 30): covered 1 stages 4,4,4,4,4,2,2,2
+    prim 0 passed out [1.0, 0.0, 0.0, 0.75] after ff0000bf st 0 debug [1.0, 0.0, 0.0, 0.75]
+    prim 2 discarded out [0.0, 0.0, 0.0, 0.0] after ff0000bf st 0 debug -
+    prim 4 passed out [0.0, 0.0, 1.0, 0.75] after 0000ffbf st 0 debug [0.0, 0.0, 1.0, 0.75]
+    prim 6 discarded out [0.0, 0.0, 0.0, 0.0] after 0000ffbf st 0 debug -
+Basic / Instanced Layers (304, 30): covered 1 stages 4,4,4,4,4,4,4,4
+    prim 0 passed out [0.0, 0.0, 0.0, 0.5] after 1a1a1abf st 0 debug [0.0, 0.0, 0.0, 0.5]
+    prim 0 passed out [0.1667, 0.25, 0.5, 0.5] after 222d4c9f st 0 debug [0.1667, 0.25, 0.5, 0.5]
+    prim 0 passed out [0.3333, 0.5, 1.0, 0.5] after 3b56a58f st 0 debug [0.3333, 0.5, 1.0, 0.5]
+    prim 0 passed out [0.5, 0.75, 0.0, 0.5] after 5d8a5387 st 0 debug [0.5, 0.75, 0.0, 0.5]
+Basic / Fan (224, 70): covered 1 stages 3,2,2,2,2,2,2,2
+    prim 0 passed out [0.3667, 0.2667, 0.6667, 1.0] after 5d44aaff st 0 debug [0.3667, 0.2667, 0.6667, 1.0]
+    prim 2 passed out [0.3167, 0.55, 0.4333, 1.0] after 518c6eff st 0 debug [0.3167, 0.55, 0.4333, 1.0]
+Basic / Line List (240, 70): covered 1 stages 3,3,3,3,3,3,3,3
+    prim 0 passed out [0.9, 0.2, 0.2, 1.0] after e53333ff st 0 debug [0.9, 0.2, 0.2, 1.0]
+    prim 2 passed out [0.3167, 0.3167, 0.9, 1.0] after 5151e5ff st 0 debug [0.3167, 0.3167, 0.9, 1.0]
+    prim 3 passed out [0.3167, 0.3167, 0.9, 1.0] after 5151e5ff st 0 debug [0.3167, 0.3167, 0.9, 1.0]
+Basic / Line Strip (256, 70): covered 1 stages 2,2,2,2,2,2,2,2
+    prim 0 passed out [0.7833, 0.3167, 0.2, 1.0] after c85133ff st 0 debug [0.7833, 0.3167, 0.2, 1.0]
+    prim 3 passed out [0.9, 0.7833, 0.7833, 1.0] after e5c8c8ff st 0 debug [0.9, 0.7833, 0.7833, 1.0]
+Basic / Point List (272, 70): covered 1 stages 3,3,3,3,3,3,3,3
+    prim 0 passed out [0.9, 0.2, 0.2, 1.0] after e53333ff st 0 debug [0.9, 0.2, 0.2, 1.0]
+    prim 2 passed out [0.2, 0.2, 0.9, 1.0] after 3333e5ff st 0 debug [0.2, 0.2, 0.9, 1.0]
+    prim 3 passed out [0.9, 0.9, 0.9, 1.0] after e5e5e5ff st 0 debug [0.9, 0.9, 0.9, 1.0]
+Basic / Point Sprites (288, 70): covered 1 stages 3,3,3,3,3,3,3,3
+    prim 0 passed out [0.3001, 0.4668, 0.0, 1.0] after 4d7700ff st 0 debug [0.3001, 0.4668, 0.0, 1.0]
+    prim 2 passed out [0.6335, 0.6335, 0.0, 1.0] after a1a100ff st 0 debug [0.6335, 0.6335, 0.0, 1.0]
+    prim 3 passed out [0.1335, 0.3001, 0.0, 1.0] after 224d00ff st 0 debug [0.1335, 0.3001, 0.0, 1.0]
+Basic / Indexed UP Layers (304, 70): covered 1 stages 3,3,3,3,3,3,3,3
+    prim 0 passed out [1.0, 0.0, 0.0, 0.5] after 991a1abf st 0 debug [1.0, 0.0, 0.0, 0.5]
+    prim 2 passed out [0.0, 1.0, 0.0, 0.5] after 4d8c0d9f st 0 debug [0.0, 1.0, 0.0, 0.5]
+    prim 4 passed out [0.0, 0.0, 1.0, 0.5] after 2746868f st 0 debug [0.0, 0.0, 1.0, 0.5]
+Basic / Instance Divisor (320, 70): covered 1 stages 6,6,6,6,6,6,6,6
+    prim 0 passed out [0.0, 0.0, 0.0, 0.5] after 1a1a1abf st 0 debug [0.0, 0.0, 0.0, 0.5]
+    prim 0 passed out [0.0, 0.0, 0.0, 0.5] after 0d0d0d9f st 0 debug [0.0, 0.0, 0.0, 0.5]
+    prim 0 passed out [0.1667, 0.25, 0.5, 0.5] after 1b26468f st 0 debug [0.1667, 0.25, 0.5, 0.5]
+    prim 0 passed out [0.1667, 0.25, 0.5, 0.5] after 22336287 st 0 debug [0.1667, 0.25, 0.5, 0.5]
+    prim 0 passed out [0.3333, 0.5, 1.0, 0.5] after 3b59b083 st 0 debug [0.3333, 0.5, 1.0, 0.5]
+    prim 0 passed out [0.3333, 0.5, 1.0, 0.5] after 486cd781 st 0 debug [0.3333, 0.5, 1.0, 0.5]
+Basic / Alpha Test Layers (336, 70): covered 1 stages 3,3,3,3,3,2,2,2
+    prim 0 passed out [0.9, 0.3, 0.3, 0.75] after e54c4cbf st 0 debug [0.9, 0.3, 0.3, 0.75]
+    prim 2 discarded out [0.0, 0.0, 0.0, 0.0] after e54c4cbf st 0 debug [0.3, 0.9, 0.3, 0.25]
+    prim 4 passed out [0.3, 0.3, 0.9, 0.75] after 4c4ce5bf st 0 debug [0.3, 0.3, 0.9, 0.75]

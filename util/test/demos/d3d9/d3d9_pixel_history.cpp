@@ -46,11 +46,14 @@ RD_TEST(D3D9_Pixel_History, D3D9GraphicsTest)
       "with rects and with the viewport and scissor, ColorFill, StretchRect, UpdateSurface, a "
       "fixed function draw and an indexed one, draws that fail D3D9's tests (the alpha test, "
       "texkill, two-sided stencil, a user clip plane and the sample mask), and draws with several "
-      "fragments at a pixel (blended, stencil and discarded layers, a strip, instances). A third, "
+      "fragments at a pixel (blended, stencil, discarded and alpha tested layers, a strip, a fan, "
+      "lines, points, point sprites, DrawIndexedPrimitiveUP, instances, an instance divisor). A "
+      "third, "
       "4x multisampled batch has only the clear and the failing draws. Run natively, its third "
       "frame records each probe pixel before the batch and after every event (colour, depth and "
       "stencil, for draws what they rasterise there as each stage of the pipeline is turned on, "
-      "and each fragment's primitive, shader output and the pixel after it) in "
+      "and each fragment's primitive, shader output, its output without the alpha test and the "
+      "pixel after it) in "
       "D3D9_Pixel_History_reference.txt in its tmp folder.";
 
   // the vertices' colours, as D3D11_Pixel_History's ProcessColor: negative is an overflow
@@ -207,10 +210,11 @@ float4 main() : COLOR0
   // that fails, at y 262 to 274, and one that passes, at y 276 to 288
   static constexpr int NumTestColumns = 8;
   // The fragment tests' draws are 12x12 squares from x = 222 every 16 pixels at y 22 to 34, each
-  // probed at (2, 8) into it, which only the square's first triangle covers. The last is at (240,
-  // 46).
+  // probed at (2, 8) into it, which only the square's first triangle covers. Then one at (240, 46),
+  // and the topologies' at y 62 to 74 from x = 222 every 16 pixels, probed the same way.
   static constexpr int NumFragmentColumns = 6;
-  static constexpr int NumFragmentProbes = NumFragmentColumns + 1;
+  static constexpr int NumTopologyColumns = 8;
+  static constexpr int NumFragmentProbes = NumFragmentColumns + 1 + NumTopologyColumns;
 
   // the pixels the shared Pixel_History test looks at, then D3D9's own writes' ones, then the
   // failure tests' (a failing and a passing one per column), then the fragment tests'
@@ -266,6 +270,15 @@ float4 main() : COLOR0
       {288, 30},
       {304, 30},
       {242, 54},
+      // the topologies
+      {224, 70},
+      {240, 70},
+      {256, 70},
+      {272, 70},
+      {288, 70},
+      {304, 70},
+      {320, 70},
+      {336, 70},
   };
 
   // what D3D9_Pixel_History.py mirrors to know where the clears and copies write
@@ -306,6 +319,8 @@ float4 main() : COLOR0
     DWORD sampleMask = ~0U;
     // SRCALPHA, INVSRCALPHA
     BOOL blend = FALSE;
+    BOOL pointSprite = FALSE;
+    float pointSize = 1.0f;
   };
 
   struct Batch
@@ -354,6 +369,10 @@ float4 main() : COLOR0
     // stores it
     float out[4] = {};
     float outDepth = -1.0f;
+    // what the shader output with the alpha test off too, unless texkill discarded it: what
+    // debugging the fragment gives
+    bool hasDebugOut = false;
+    float debugOut[4] = {};
     // the pixel after it
     uint32_t rgba = 0;
     float depth = -1.0f;
@@ -386,6 +405,8 @@ float4 main() : COLOR0
 
   std::vector<Record> records;
   bool recording = false;
+  // the native run's queries and shader outputs with the alpha test off
+  bool noAlphaTest = false;
   std::string curMarker;
   State cur;
   Batch *curBatch = NULL;
@@ -458,6 +479,11 @@ float4 main() : COLOR0
     dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
     dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
     dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    dev->SetRenderState(D3DRS_POINTSPRITEENABLE, s.pointSprite);
+    dev->SetRenderState(D3DRS_POINTSCALEENABLE, FALSE);
+    DWORD size = 0;
+    memcpy(&size, &s.pointSize, sizeof(size));
+    dev->SetRenderState(D3DRS_POINTSIZE, size);
   }
 
   void SetState(const State &s)
@@ -488,7 +514,8 @@ float4 main() : COLOR0
 
     IDirect3DPixelShader9 *white = vsModel >= 3 ? whitePS3 : whitePS2;
     dev->SetPixelShader(stage >= Stage_Shader ? ps.GetInterfacePtr() : white);
-    dev->SetRenderState(D3DRS_ALPHATESTENABLE, stage >= Stage_Shader ? alphaTest : FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE,
+                        stage >= Stage_Shader && !noAlphaTest ? alphaTest : FALSE);
     dev->SetRenderState(D3DRS_CULLMODE, stage >= Stage_Cull ? cull : D3DCULL_NONE);
     dev->SetRenderState(D3DRS_CLIPPLANEENABLE, stage >= Stage_ClipPlanes ? clipPlanes : 0);
     dev->SetRenderState(D3DRS_MULTISAMPLEMASK, stage >= Stage_SampleMask ? sampleMask : ~0U);
@@ -712,6 +739,8 @@ float4 main() : COLOR0
     dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
     dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    if(noAlphaTest)
+      dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
     dev->SetRenderState(D3DRS_ZENABLE, hasDepth ? D3DZB_TRUE : D3DZB_FALSE);
     dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
     dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
@@ -843,6 +872,44 @@ float4 main() : COLOR0
     if(!outDraws.empty())
       ShaderOutputs(prefix, outDraws, outCols.data(), outDepths.data());
 
+    // with the alpha test, what the shader output with it off too, for the fragments texkill
+    // didn't discard: what debugging them gives. Without it, that's what it output.
+    std::vector<std::pair<int, UINT>> debugDraws;
+    std::vector<bool> killed[NumProbes];
+    for(int p = 0; p < NumProbes; p++)
+    {
+      DWORD keptBefore = 0;
+      for(size_t k = 0; k < prims[p].size(); k++)
+      {
+        const UINT n = prims[p][k] + 1;
+        bool kill = discarded[p][k];
+        if(alphaTest)
+        {
+          // fixed function has no texkill
+          kill = false;
+          if(ps)
+          {
+            noAlphaTest = true;
+            const DWORD kept = Query([&]() { prefix(n); }, vsModel, p, Stage_Shader);
+            noAlphaTest = false;
+            kill = kept == keptBefore;
+            keptBefore = kept;
+          }
+          if(!kill)
+            debugDraws.push_back({p, n});
+        }
+        killed[p].push_back(kill);
+      }
+    }
+    std::vector<Float4> debugCols(debugDraws.size());
+    std::vector<float> debugDepths(debugDraws.size());
+    if(!debugDraws.empty())
+    {
+      noAlphaTest = true;
+      ShaderOutputs(prefix, debugDraws, debugCols.data(), debugDepths.data());
+      noAlphaTest = false;
+    }
+
     // the pixel after each fragment, for probes with several: grouped by the primitives drawn
     std::map<UINT, std::vector<std::pair<int, size_t>>> byPrefix;
     for(int p = 0; p < NumProbes; p++)
@@ -889,7 +956,7 @@ float4 main() : COLOR0
     if(!byPrefix.empty())
       ReplaySteps();
 
-    size_t o = 0;
+    size_t o = 0, d = 0;
     for(int p = 0; p < NumProbes; p++)
     {
       float depthBefore = before[p].depth;
@@ -907,6 +974,12 @@ float4 main() : COLOR0
 
         if(discarded[p][k])
           f.result = FragValue::Discarded;
+
+        if(!killed[p][k])
+        {
+          f.hasDebugOut = true;
+          memcpy(f.debugOut, alphaTest ? debugCols[d++].v : f.out, sizeof(f.debugOut));
+        }
 
         if(prims[p].size() > 1)
         {
@@ -1015,7 +1088,8 @@ float4 main() : COLOR0
     // colour as RRGGBBAA, depth as float bits, stencil, and for draws the samples with each stage
     // on, separated by commas ("-" for the rest). F, after a draw's P: a fragment there, its
     // primitive, result (passed, discarded, depth, stencil), shader output colour and depth as
-    // float bits, then the pixel after it as in P. Batch starts have kind "start".
+    // float bits, then the pixel after it as in P, then the shader output colour with the alpha
+    // test off ("-" when texkill discarded it). Batch starts have kind "start".
     const char *results[] = {"passed", "discarded", "depth", "stencil"};
     for(const Record &r : records)
     {
@@ -1034,9 +1108,15 @@ float4 main() : COLOR0
         fprintf(f, "P\t%d\t%d\t%d\t%08x\t%08x\t%d\t%s\n", Probes[p][0], Probes[p][1], v.covered,
                 v.rgba, bits(v.depth), v.stencil, stages.c_str());
         for(const FragValue &fr : v.frags)
-          fprintf(f, "F\t%u\t%s\t%08x,%08x,%08x,%08x\t%08x\t%08x\t%08x\t%d\n", fr.prim,
+        {
+          char debugOut[64] = "-";
+          if(fr.hasDebugOut)
+            snprintf(debugOut, sizeof(debugOut), "%08x,%08x,%08x,%08x", bits(fr.debugOut[0]),
+                     bits(fr.debugOut[1]), bits(fr.debugOut[2]), bits(fr.debugOut[3]));
+          fprintf(f, "F\t%u\t%s\t%08x,%08x,%08x,%08x\t%08x\t%08x\t%08x\t%d\t%s\n", fr.prim,
                   results[fr.result], bits(fr.out[0]), bits(fr.out[1]), bits(fr.out[2]),
-                  bits(fr.out[3]), bits(fr.outDepth), fr.rgba, bits(fr.depth), fr.stencil);
+                  bits(fr.out[3]), bits(fr.outDepth), fr.rgba, bits(fr.depth), fr.stencil, debugOut);
+        }
       }
     }
     fclose(f);
@@ -1089,6 +1169,23 @@ float4 main() : COLOR0
     const UINT manyFirst = (UINT)verts.size();
     for(const DefaultA2V &v : square(240.0f, 46.0f, Vec4f()))
       verts.push_back(v);
+    // the instance divisor's square, at (318, 62)
+    const UINT divisorFirst = (UINT)verts.size();
+    for(const DefaultA2V &v : square(318.0f, 62.0f, Vec4f()))
+      verts.push_back(v);
+
+    // A fan at (222, 62) around its top left corner, folded back over itself: triangle 0 (tl, tr,
+    // bl) is clockwise, 1 (tl, bl, tr) counter-clockwise, so culled, and 2 (tl, tr, bl) clockwise
+    // again, with other colours. So at (2, 8) into it, triangles 0 and 2 are drawn.
+    const UINT fanFirst = (UINT)verts.size();
+    {
+      const float l = 222.0f, t = 62.0f, r = l + 12.0f, b = t + 12.0f;
+      verts.push_back({clip(l, t), Vec4f(0.9f, 0.3f, 0.1f, 1.0f), Vec2f()});
+      verts.push_back({clip(r, t), Vec4f(0.1f, 0.9f, 0.3f, 1.0f), Vec2f()});
+      verts.push_back({clip(l, b), Vec4f(0.3f, 0.1f, 0.9f, 1.0f), Vec2f()});
+      verts.push_back({clip(r, t), Vec4f(0.6f, 0.6f, 0.1f, 1.0f), Vec2f()});
+      verts.push_back({clip(l, b), Vec4f(0.1f, 0.6f, 0.6f, 1.0f), Vec2f()});
+    }
 
     IDirect3DVertexBuffer9Ptr vb = MakeVB(verts.data(), UINT(sizeof(DefaultA2V) * verts.size()));
 
@@ -1347,6 +1444,68 @@ float4 main() : COLOR0
       };
     }
 
+    // The topologies, at y 62 to 74, probed at (2, 8) into their columns. D3D9's pixel centres are
+    // at whole coordinates, so lines at y + 0.25 cross the probe's row, and points 0.2 from a
+    // pixel's centre cover it.
+    auto topVert = [&](float px, float py, Vec4f col) {
+      return DefaultA2V{clip(px, py), col, Vec2f()};
+    };
+    const Vec4f red(0.9f, 0.2f, 0.2f, 1.0f), green(0.2f, 0.9f, 0.2f, 1.0f),
+        blue(0.2f, 0.2f, 0.9f, 1.0f), white(0.9f, 0.9f, 0.9f, 1.0f);
+    // at (238, 62): lines 0, 2 and 3 (backwards) cross the probe, 1 is below it
+    const std::vector<DefaultA2V> lineList = {
+        topVert(238.0f, 70.25f, red),   topVert(250.0f, 70.25f, red),
+        topVert(238.0f, 74.25f, green), topVert(250.0f, 74.25f, green),
+        topVert(238.0f, 70.25f, blue),  topVert(250.0f, 70.25f, white),
+        topVert(250.0f, 70.25f, white), topVert(238.0f, 70.25f, blue),
+    };
+    // at (254, 62): lines 0 and 3 cross the probe, 1 and 2 go down and back to its left
+    const std::vector<DefaultA2V> lineStrip = {
+        topVert(254.0f, 70.25f, red),  topVert(266.0f, 70.25f, green),
+        topVert(258.0f, 74.25f, blue), topVert(254.0f, 70.25f, white),
+        topVert(266.0f, 70.25f, red),
+    };
+    // at (270, 62), the probe (272, 70): points 0, 2 and 3 cover it, 1 is to its right
+    const std::vector<DefaultA2V> pointList = {
+        topVert(272.2f, 70.2f, red),
+        topVert(276.2f, 70.2f, green),
+        topVert(272.2f, 70.2f, blue),
+        topVert(272.2f, 70.2f, white),
+    };
+    // at (286, 62), the probe (288, 70): 6 pixel sprites, of which 0, 2 and 3 cover it
+    const std::vector<DefaultA2V> spriteList = {
+        topVert(289.2f, 70.2f, red),
+        topVert(296.2f, 66.2f, green),
+        topVert(287.2f, 69.2f, blue),
+        topVert(290.2f, 71.2f, white),
+    };
+    // at (302, 62): three blended squares of 4 corners each, indexed as two triangles each, the
+    // first of which covers the probe
+    std::vector<DefaultA2V> indexedUPVerts;
+    std::vector<uint16_t> indexedUPIdx;
+    for(const Vec4f &c : {Vec4f(1, 0, 0, 0.5f), Vec4f(0, 1, 0, 0.5f), Vec4f(0, 0, 1, 0.5f)})
+    {
+      const uint16_t first = (uint16_t)indexedUPVerts.size();
+      const float l = 302.0f, t = 62.0f, r = l + 12.0f, b = t + 12.0f;
+      indexedUPVerts.push_back(topVert(l, t, c));
+      indexedUPVerts.push_back(topVert(r, t, c));
+      indexedUPVerts.push_back(topVert(l, b, c));
+      indexedUPVerts.push_back(topVert(r, b, c));
+      for(int i : {0, 1, 2, 1, 3, 2})
+        indexedUPIdx.push_back(uint16_t(first + i));
+    }
+    // at (334, 62): the alpha test with a pixel shader, alphas 0.75, 0.25, 0.75
+    const std::vector<DefaultA2V> alphaShaderLayers = [&]() {
+      std::vector<DefaultA2V> ret;
+      for(const Vec4f &c : {Vec4f(0.9f, 0.3f, 0.3f, 0.75f), Vec4f(0.3f, 0.9f, 0.3f, 0.25f),
+                            Vec4f(0.3f, 0.3f, 0.9f, 0.75f)})
+      {
+        std::vector<DefaultA2V> sq = square(334.0f, 62.0f, c);
+        ret.insert(ret.end(), sq.begin(), sq.end());
+      }
+      return ret;
+    }();
+
     // -y + d >= 0 keeps clip space y <= d, the pixels below y = 275, so it clips column 5's top
     // square
     const float clipPlane[4] = {0.0f, -1.0f, 0.0f,
@@ -1460,6 +1619,11 @@ float4 main() : COLOR0
     State instanceState = blendState;
     instanceState.vs = instVS;
 
+    // the topologies, culling counter-clockwise triangles
+    State spriteState = testState;
+    spriteState.pointSprite = TRUE;
+    spriteState.pointSize = 6.0f;
+
     // the first n primitives of draws
     auto upPrefix = [&](const std::vector<DefaultA2V> &v) {
       return [&v, this](UINT n) {
@@ -1482,8 +1646,10 @@ float4 main() : COLOR0
     };
     // instances of a square with instance data in stream 1: whole instances, then the first prims
     // of the next one alone with stream 1 moved on to it, as the GPU orders them
-    auto instancedPrefix = [&](UINT first, IDirect3DVertexBuffer9Ptr &instData, UINT primsPerInst) {
-      return [first, &instData, primsPerInst, &vb, &ib, &instanceDecl, this](UINT n) {
+    // with each instance's data used by divisor instances
+    auto instancedPrefix = [&](UINT first, IDirect3DVertexBuffer9Ptr &instData, UINT primsPerInst,
+                               UINT divisor) {
+      return [first, &instData, primsPerInst, divisor, &vb, &ib, &instanceDecl, this](UINT n) {
         dev->SetVertexDeclaration(instanceDecl);
         dev->SetStreamSource(0, vb, 0, sizeof(DefaultA2V));
         dev->SetIndices(ib);
@@ -1492,14 +1658,14 @@ float4 main() : COLOR0
         {
           dev->SetStreamSource(1, instData, 0, sizeof(float) * 4);
           dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | whole);
-          dev->SetStreamSourceFreq(1, UINT(D3DSTREAMSOURCE_INSTANCEDATA | 1));
+          dev->SetStreamSourceFreq(1, UINT(D3DSTREAMSOURCE_INSTANCEDATA | divisor));
           dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, first, 0, 3 * primsPerInst, 0, primsPerInst);
         }
         if(rest > 0)
         {
-          dev->SetStreamSource(1, instData, whole * sizeof(float) * 4, sizeof(float) * 4);
+          dev->SetStreamSource(1, instData, (whole / divisor) * sizeof(float) * 4, sizeof(float) * 4);
           dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | 1);
-          dev->SetStreamSourceFreq(1, UINT(D3DSTREAMSOURCE_INSTANCEDATA | 1));
+          dev->SetStreamSourceFreq(1, UINT(D3DSTREAMSOURCE_INSTANCEDATA | divisor));
           dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, first, 0, 3 * primsPerInst, 0, rest);
         }
         dev->SetStreamSourceFreq(0, 1);
@@ -1819,10 +1985,74 @@ float4 main() : COLOR0
 
             Marker("Instanced Layers");
             SetState(instanceState);
-            Draw(instancedPrefix(instancedFirst, layerVB, 2), 4 * 2, 2);
+            Draw(instancedPrefix(instancedFirst, layerVB, 2, 1), 4 * 2, 2);
 
             Marker("Many Instances");
-            Draw(instancedPrefix(manyFirst, layerVB, 2), 300 * 2, 2);
+            Draw(instancedPrefix(manyFirst, layerVB, 2, 1), 300 * 2, 2);
+
+            // the topologies
+            Marker("Fan");
+            SetState(testState);
+            Draw(
+                [&](UINT n) {
+                  dev->SetVertexDeclaration(defaultDecl);
+                  dev->SetStreamSource(0, vb, 0, sizeof(DefaultA2V));
+                  dev->DrawPrimitive(D3DPT_TRIANGLEFAN, fanFirst, n);
+                },
+                3);
+
+            Marker("Line List");
+            Draw(
+                [&](UINT n) {
+                  dev->SetVertexDeclaration(defaultDecl);
+                  dev->DrawPrimitiveUP(D3DPT_LINELIST, n, lineList.data(), sizeof(DefaultA2V));
+                },
+                UINT(lineList.size() / 2));
+
+            Marker("Line Strip");
+            Draw(
+                [&](UINT n) {
+                  dev->SetVertexDeclaration(defaultDecl);
+                  dev->DrawPrimitiveUP(D3DPT_LINESTRIP, n, lineStrip.data(), sizeof(DefaultA2V));
+                },
+                UINT(lineStrip.size() - 1));
+
+            Marker("Point List");
+            Draw(
+                [&](UINT n) {
+                  dev->SetVertexDeclaration(defaultDecl);
+                  dev->DrawPrimitiveUP(D3DPT_POINTLIST, n, pointList.data(), sizeof(DefaultA2V));
+                },
+                UINT(pointList.size()));
+
+            Marker("Point Sprites");
+            SetState(spriteState);
+            Draw(
+                [&](UINT n) {
+                  dev->SetVertexDeclaration(defaultDecl);
+                  dev->DrawPrimitiveUP(D3DPT_POINTLIST, n, spriteList.data(), sizeof(DefaultA2V));
+                },
+                UINT(spriteList.size()));
+
+            Marker("Indexed UP Layers");
+            SetState(blendState);
+            Draw(
+                [&](UINT n) {
+                  dev->SetVertexDeclaration(defaultDecl);
+                  dev->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, UINT(indexedUPVerts.size()), n,
+                                              indexedUPIdx.data(), D3DFMT_INDEX16,
+                                              indexedUPVerts.data(), sizeof(DefaultA2V));
+                },
+                UINT(indexedUPIdx.size() / 3));
+
+            // 6 instances, two of each colour
+            Marker("Instance Divisor");
+            SetState(instanceState);
+            Draw(instancedPrefix(divisorFirst, layerVB, 2, 2), 6 * 2, 2);
+
+            Marker("Alpha Test Layers");
+            SetState(alphaState);
+            Draw(upPrefix(alphaShaderLayers), UINT(alphaShaderLayers.size() / 3));
 
             SetState(testState);
           }

@@ -85,7 +85,21 @@ DESIGNED_FRAGMENTS = {
     ('Folded Strip', (288, 30)): {'*': [(0, 'passed'), (3, 'passed')]},
     ('Instanced Layers', (304, 30)): {'*': [(0, 'passed')] * 4},
     ('Many Instances', (242, 54)): {'*': [(0, 'passed')] * 255},
+    # the topologies. The fan's triangle 1 is culled.
+    ('Fan', (224, 70)): {'*': [(0, 'passed'), (2, 'passed')]},
+    ('Line List', (240, 70)): {'*': [(0, 'passed'), (2, 'passed'), (3, 'passed')]},
+    ('Line Strip', (256, 70)): {'*': [(0, 'passed'), (3, 'passed')]},
+    ('Point List', (272, 70)): {'*': [(0, 'passed'), (2, 'passed'), (3, 'passed')]},
+    ('Point Sprites', (288, 70)): {'*': [(0, 'passed'), (2, 'passed'), (3, 'passed')]},
+    ('Indexed UP Layers', (304, 70)): {'*': [(0, 'passed'), (2, 'passed'), (4, 'passed')]},
+    ('Instance Divisor', (320, 70)): {'*': [(0, 'passed')] * 6},
+    ('Alpha Test Layers', (336, 70)): {'*': [(0, 'passed'), (2, 'discarded'), (4, 'passed')]},
 }
+
+# Debugging a fragment with its primitive gives what the shader output for it natively, with the
+# alpha test off (D3D9_Pixel_History's F lines): its inputs are the fragment's, whatever it did. The
+# debugged output is allowed this much relative to the value, at least 1, as D3D9_Shader_Debug_Zoo.
+DEBUG_TOLERANCE = 1.0e-6
 
 
 def stage_failure(stages):
@@ -151,6 +165,9 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
                         'col': [unorm8((rgba >> s) & 0xff) for s in (24, 16, 8, 0)],
                         'depth': float_of(int(parts[6], 16)),
                         'stencil': int(parts[7]),
+                        # None when texkill discarded it
+                        'debug_out': None if parts[8] == '-' else [float_of(int(v, 16))
+                                                                   for v in parts[8].split(',')],
                     })
         if not batches:
             raise rdtest.TestFailureException("The native run recorded nothing")
@@ -215,6 +232,8 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
         depth_diff = 0.0
         failures = {}
         split = 0
+        # the draws to debug fragments of: those with several, and the designed ones
+        to_debug = []
         for (_, mods), (eid, kind, marker, _, before, after) in zip(groups, expected):
             name = f"{what} event {eid} ({marker})"
             native_frags = after['probes'][probe]['frags'] if kind == 'draw' else []
@@ -234,6 +253,8 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
                                                   f"{len(native_frags)}")
             if len(mods) > 1:
                 split += 1
+            if not depth_target and (len(mods) > 1 or (marker, probe) in DESIGNED_FRAGMENTS):
+                to_debug.append((eid, marker, probe, mods, native_frags))
             # with one fragment, it's the draw, and fails as the draw's counts say
             if len(mods) == 1:
                 failure = stage_failure(after['probes'][probe]['stages'])
@@ -283,7 +304,7 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
             if prev['col'] != after['probes'][probe]['col'] or prev['depth'] != after['probes'][probe]['depth']:
                 raise rdtest.TestFailureException(f"{name}: natively, the last fragment's pixel isn't the draw's")
 
-        return len(modifs), depth_diff, failures, split
+        return len(modifs), depth_diff, failures, split, to_debug
 
     def check_value(self, name: str, val: rd.ModificationValue, native, depth_target: bool, has_depth: bool):
         """A pixel's value against the native one: colour, and depth and stencil with a depth stencil.
@@ -350,6 +371,93 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
                                                       f"{val.stencil}, expected none (-1)")
 
         return failure, depth_diff
+
+    def debug_outputs(self, trace, variables):
+        """The debugged pixel's outputs by register: oC# and oDepth, through the output signature."""
+        refl = self.controller.GetPipelineState().GetShaderReflection(rd.ShaderStage.Pixel)
+        ret = {}
+        for i, sig in enumerate(refl.outputSignature):
+            source = self.find_source_var(trace.sourceVars, i, rd.DebugVariableType.Variable)
+            if source is None:
+                raise rdtest.TestFailureException(f"The trace has no source variable for {sig.semanticIdxName}")
+            value = self.evaluate_source_var(source, variables).value.f32v
+            if sig.systemValue == rd.ShaderBuiltin.DepthOutput:
+                ret['oDepth'] = [value[0]]
+            else:
+                ret[f'oC{sig.regIndex}'] = list(value[0:4])
+        return ret
+
+    def debug_fragment(self, name: str, x: int, y: int, primitive: int):
+        """oC0 of the pixel debugged with a primitive, or with none (-1)."""
+        inputs = rd.DebugPixelInputs()
+        if primitive >= 0:
+            inputs.primitive = primitive
+        with self.debug_pixel(x, y, inputs) as debug:
+            if debug.trace.debugger is None:
+                raise rdtest.TestFailureException(f"{name}: couldn't be debugged")
+            _, variables = self.process_trace(debug.trace)
+            return self.debug_outputs(debug.trace, variables)['oC0']
+
+    def check_debug(self, batch_name: str, to_debug):
+        """Debugging each draw's fragments with their primitives, as the pixel history window does, gives
+        what the shader output for that fragment natively: for each primitive the last fragment with it,
+        which with instancing is the last instance's."""
+        compared = 0
+        exact = 0
+        worst = 0.0
+        kinds = {}
+        skipped = {}
+        for eid, marker, (x, y), mods, frags in to_debug:
+            self.set_event(eid, True)
+            refl = self.controller.GetPipelineState().GetShaderReflection(rd.ShaderStage.Pixel)
+            if refl is None or not refl.debugInfo.debuggable:
+                skipped[marker] = 'fixed function' if refl is None else refl.debugInfo.debugStatus
+                continue
+
+            last = {}
+            for k, m in enumerate(mods):
+                last[m.primitiveID] = k
+            for prim, k in sorted(last.items()):
+                f = frags[k]
+                name = f"{batch_name} '{marker}' ({x}, {y}) primitive {prim}"
+                got = self.debug_fragment(name, x, y, prim)
+                if f['debug_out'] is None:
+                    # texkill discarded it: natively there's nothing to compare with
+                    kinds['discarded by texkill, not compared'] = kinds.get('discarded by texkill, not compared', 0) + 1
+                    continue
+                kind = {'passed': 'passed', 'depth': 'hidden by the depth test',
+                        'stencil': 'failed the stencil test',
+                        'discarded': 'rejected by the alpha test'}[f['result']]
+                kinds[kind] = kinds.get(kind, 0) + 1
+                for c in range(4):
+                    compared += 1
+                    native = f['debug_out'][c]
+                    if struct.pack('<f', got[c]) == struct.pack('<f', native):
+                        exact += 1
+                        continue
+                    diff = abs(got[c] - native) / max(1.0, abs(native))
+                    worst = max(worst, diff)
+                    if diff > DEBUG_TOLERANCE:
+                        raise rdtest.TestFailureException(f"{name}: debugging gives oC0 {got}, natively the "
+                                                          f"fragment output {f['debug_out']}")
+
+            # a primitive that doesn't reach the pixel, or doesn't exist, is debugged as if none was chosen
+            if marker == 'Fan':
+                default = self.debug_fragment(f"{batch_name} 'Fan' ({x}, {y})", x, y, -1)
+                for prim in (1, 99):
+                    got = self.debug_fragment(f"{batch_name} 'Fan' ({x}, {y}) primitive {prim}", x, y, prim)
+                    if got != default:
+                        raise rdtest.TestFailureException(f"{batch_name} 'Fan': primitive {prim} doesn't reach "
+                                                          f"({x}, {y}), but debugging it gives {got}, not what "
+                                                          f"debugging with no primitive gives, {default}")
+                kinds['not reaching the pixel, debugged as none chosen'] = 2
+
+        rdtest.log.success(f"{batch_name}: debugging fragments with their primitives gives their outputs natively, "
+                           f"{exact} of {compared} components bit for bit" +
+                           (f", the others within {worst:.3g}" if exact < compared else "") + ": " +
+                           ", ".join(f"{k} {v}" for k, v in sorted(kinds.items())))
+        for marker, why in sorted(skipped.items()):
+            rdtest.log.print(f"{batch_name}: '{marker}' isn't debugged: {why}")
 
     def check_designed(self, batch_name: str, events):
         """The native run's counts agree with what the demo's draws are made to do."""
@@ -433,12 +541,14 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
             split = 0
             depth_diff = 0.0
             failures = {}
+            to_debug = []
             for target, depth_target in targets:
                 for probe in probes:
-                    n, diff, fails, s = self.check_history(batch_name, events, target, depth_target, has_depth,
-                                                           probe, last.eventId)
+                    n, diff, fails, s, d = self.check_history(batch_name, events, target, depth_target,
+                                                              has_depth, probe, last.eventId)
                     listed += n
                     split += s
+                    to_debug += d
                     depth_diff = max(depth_diff, diff)
                     for k, v in fails.items():
                         failures[k] = failures.get(k, 0) + v
@@ -450,6 +560,11 @@ class D3D9_Pixel_History(rdtest.D3D9_Test):
                                f"with their primitives and shader outputs")
             rdtest.log.success(f"{batch_name}: the draws and fragments listed failed as they did natively: " +
                                ", ".join(f"{k} {v}" for k, v in sorted(failures.items())))
+
+            if batch_name != 'Multisampled':
+                start = time.time()
+                self.check_debug(batch_name, to_debug)
+                rdtest.log.print(f"{batch_name}: debugging took {time.time() - start:.1f}s")
 
             # only the events up to the current one
             simple = next((e for e in events if e[2] == 'Simple Test'), None)

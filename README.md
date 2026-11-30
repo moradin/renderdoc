@@ -63,7 +63,9 @@ The detailed status, with how each part works and how it was tested, is in
     stencil test. Draws are listed if they rasterise anything at the pixel, clears and copies if
     they write it. A draw is split into its fragments there, each with its primitive, its shader
     output and the pixel after it, with blending, depth and stencil between a draw's own fragments
-    exact (up to 255 fragments, as on the other APIs). Not yet on multisampled targets;
+    exact (up to 255 fragments, as on the other APIs). Not yet on multisampled targets. "Debug
+    Pixel" on a fragment debugs that fragment, from its primitive, even where it was hidden or
+    rejected; with instancing, the primitive's last instance at the pixel;
   - GPU durations (the Event Browser's Duration column) and samples passed, in the Performance
     Counter Viewer too;
   - resource usage: the Resource Inspector's usage list and the timeline's usage markers;
@@ -84,8 +86,8 @@ Not implemented:
   debugged either, since it isn't a shader. They say why in the UI;
 - stepping through HLSL source: shaders are debugged in their assembly, since the debug
   information `/Zi` adds to shader model 2 and 3 bytecode isn't read;
-- in pixel history (step 6 of the plan, in progress): debugging a fragment's own primitive, the
-  fragments of draws to multisampled targets, and some render target formats (A8, L8, L16). Draws
+- in pixel history (step 6 of the plan, in progress): the fragments of draws to multisampled
+  targets, and some render target formats (A8, L8, L16). Draws
   whose fragments at the pixel are all outside the depth range aren't listed, since D3D9 can't turn
   depth clipping off;
 - GPU counters other than duration and samples passed: D3D9 has no pipeline statistics query;
